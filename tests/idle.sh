@@ -74,7 +74,9 @@ sends=$(count "$T/relay.log" "la-do mailbox fetch")
 if wait_for 120 grep -q "la-do mailbox erase" "$T/relay.log"; then
   ok "bob's mailbox is erased with mail still waiting"
 else
-  fail "bob's mailbox was not erased within 120 s"
+  fail "bob's mailbox was not erased within 120 s (send: $out)"
+  grep -o "la-do [a-z_ ]*" "$T/relay.log" | sort | uniq -c
+  tail -40 "$T/relay.log"
 fi
 if [ "$(count "$T/relay.log" "la-do mailbox erase")" = 1 ]; then
   ok "alice's mailbox (connected) is kept"
