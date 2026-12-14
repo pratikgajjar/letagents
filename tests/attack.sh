@@ -484,6 +484,9 @@ check "G5 a table update older than the last one: replayed ($out)" grep -q '^401
 # xg is an external person's machine. alice joins xg's invite with --agent guide: xg may reach only alice's
 # guide, and guide may write only to xg. Paths: daemon.sock (CLI), `letagents mcp`, the pi-intercom adapter.
 la xg init xg >/dev/null || die "init xg"
+# In wrangler dev every local daemon logs in from one IP, and the sections above use up its 10 inbox logins a
+# minute (RL_INBOX): xg's first login got 429 and its retry came after the wait below. Start it in a new window.
+sleep 61
 start_daemon xg
 wait_for 30 grep -q "inbox: connected" "$T/xg.log" || die "xg daemon did not connect"
 I=$(la xg invite --no-service 2>/dev/null | sed -n 's/^address: *//p')
