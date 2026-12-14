@@ -98,7 +98,7 @@ const MAX_ENVELOPE: usize = 32 * 1024; // agent messages are text; 32 KiB is ple
 const MIN_ENVELOPE: usize = 3 + 32 + 12 + 16;
 const MAX_STORED: i64 = 200; // per mailbox: at most ~6.4 MiB ever stored
 const TTL_MS: i64 = 48 * 3600 * 1000; // undelivered mail is deleted after 48 h
-const IDLE_MS: i64 = 14 * 24 * 3600 * 1000; // a mailbox unused for 14 days is erased entirely
+const IDLE_MS: i64 = 14 * 24 * 3600 * 1000; // a mailbox its owner has not used for 14 days is erased entirely, waiting mail included
 const CLOCK_SKEW_MS: i64 = 120_000;
 const SEND_PER_MINUTE: u32 = 60; // per mailbox, on top of the per-IP edge limits
 const MAX_DROPS: usize = 64; // per mailbox: per-contact drop codes (hashes only), see PROTOCOL.md
@@ -376,6 +376,19 @@ pub struct Mailbox {
     window_count: Cell<u32>,
     drops_start: Cell<i64>,
     drops_count: Cell<u32>,
+    /// The alarm erased the storage, tables included, but the object lives on: the next request makes them again.
+    erased: Cell<bool>,
+}
+
+/// The mailbox tables, made when the object starts and again after an erase.
+fn mailbox_schema(sql: &SqlStorage) {
+    let _ = sql.exec("CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL)", None);
+    let _ = sql.exec(
+        "CREATE TABLE IF NOT EXISTS msgs (seq INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, ct BLOB NOT NULL)",
+        None,
+    );
+    // Per-contact drop codes: SHA-256 only, at most MAX_DROPS rows, exp 0 = until the owner removes it.
+    let _ = sql.exec("CREATE TABLE IF NOT EXISTS drops (h TEXT PRIMARY KEY, exp INTEGER NOT NULL)", None);
 }
 
 impl Mailbox {
@@ -439,6 +452,8 @@ impl Mailbox {
         }
         let count: Count = self.sql().exec("SELECT COUNT(*) AS n FROM msgs", None)?.one()?;
         if count.n >= MAX_STORED {
+            // Mailboxes from before the alarm fix hold an alarm decades away: a send to a full one moves it.
+            self.schedule_cleanup().await?;
             return json(507, serde_json::json!({ "error": "mailbox full" }));
         }
         let seq: Seq = self
@@ -600,20 +615,24 @@ impl Mailbox {
 
 impl DurableObject for Mailbox {
     fn new(state: State, env: Env) -> Self {
-        let sql = state.storage().sql();
-        let _ = sql.exec("CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL)", None);
-        let _ = sql.exec(
-            "CREATE TABLE IF NOT EXISTS msgs (seq INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, ct BLOB NOT NULL)",
-            None,
-        );
-        // Per-contact drop codes: SHA-256 only, at most MAX_DROPS rows, exp 0 = until the owner removes it.
-        let _ = sql.exec("CREATE TABLE IF NOT EXISTS drops (h TEXT PRIMARY KEY, exp INTEGER NOT NULL)", None);
-        Self { state, env, window_start: Cell::new(0), window_count: Cell::new(0), drops_start: Cell::new(0), drops_count: Cell::new(0) }
+        mailbox_schema(&state.storage().sql());
+        Self {
+            state,
+            env,
+            window_start: Cell::new(0),
+            window_count: Cell::new(0),
+            drops_start: Cell::new(0),
+            drops_count: Cell::new(0),
+            erased: Cell::new(false),
+        }
     }
 
     async fn fetch(&self, req: Request) -> Result<Response> {
         let path = req.url()?.path().to_string();
         count_do(&self.env, "mailbox fetch");
+        if self.erased.replace(false) {
+            mailbox_schema(&self.sql());
+        }
         let id = path.rsplit('/').next().unwrap_or_default().to_string();
         if path.starts_with("/v1/send/") {
             self.send(req).await
@@ -663,12 +682,13 @@ impl DurableObject for Mailbox {
         let now = now_ms();
         self.sql().exec("DELETE FROM msgs WHERE ts < ?", vec![(now - TTL_MS).into()])?;
         self.sql().exec("DELETE FROM drops WHERE exp > 0 AND exp < ?", vec![now.into()])?;
-        let left: Count = self.sql().exec("SELECT COUNT(*) AS n FROM msgs", None)?.one()?;
-        let last_seen: i64 = self.meta("last_seen")?.and_then(|v| v.parse().ok()).unwrap_or(0);
-        let online = !self.state.get_websockets_with_tag("owner").is_empty();
-        if left.n == 0 && !online && now - last_seen > IDLE_MS {
-            // Idle and empty: erase the whole mailbox. It costs nothing until its owner returns.
+        if now - self.seen_at()? > self.idle_ms() {
+            // Its owner has not been back for IDLE_MS: erase the whole mailbox, waiting mail included. Mail
+            // nobody fetches would otherwise keep it alive and full (507) for as long as a contact keeps
+            // sending. Senders then get "no such mailbox"; the owner's next login makes it again.
+            count_do(&self.env, "mailbox erase");
             self.state.storage().delete_all().await?;
+            self.erased.set(true);
             return Response::ok("");
         }
         self.schedule_cleanup().await?;
@@ -677,22 +697,35 @@ impl DurableObject for Mailbox {
 }
 
 impl Mailbox {
+    /// When the owner was last here: now while a WebSocket is open (pings and acks over it do not
+    /// refresh `last_seen`), otherwise the last login, ack, drop-table update or close.
+    fn seen_at(&self) -> Result<i64> {
+        if !self.state.get_websockets_with_tag("owner").is_empty() {
+            return Ok(now_ms());
+        }
+        Ok(self.meta("last_seen")?.and_then(|v| v.parse().ok()).unwrap_or(0))
+    }
+
+    /// IDLE_MS; tests may shorten it with the IDLE_MS var.
+    fn idle_ms(&self) -> i64 {
+        self.env.var("IDLE_MS").ok().and_then(|v| v.to_string().parse().ok()).unwrap_or(IDLE_MS)
+    }
+
     /// One alarm per mailbox, at the next moment something can be deleted: the oldest message's
-    /// expiry, or the idle deadline. No periodic polling.
+    /// expiry or the idle deadline, whichever comes first. No periodic polling.
     async fn schedule_cleanup(&self) -> Result<()> {
         #[derive(Deserialize)]
         struct Oldest {
             ts: Option<i64>,
         }
         let oldest: Oldest = self.sql().exec("SELECT MIN(ts) AS ts FROM msgs", None)?.one()?;
-        let last_seen: i64 = self.meta("last_seen")?.and_then(|v| v.parse().ok()).unwrap_or_else(now_ms);
-        let at = match oldest.ts {
-            Some(ts) => ts + TTL_MS + 60_000,
-            None => last_seen + IDLE_MS + 60_000,
-        };
+        let idle_at = self.seen_at()? + self.idle_ms();
+        let at = oldest.ts.map_or(idle_at, |ts| idle_at.min(ts + TTL_MS)) + 60_000;
         let at = at.max(now_ms() + 60_000);
         if self.state.storage().get_alarm().await? != Some(at) {
-            self.state.storage().set_alarm(at).await?;
+            // A plain i64 is an offset from now in workers-rs (ScheduledTime::from), not a time: pass a Date.
+            let when = js_sys::Date::new(&wasm_bindgen::JsValue::from_f64(at as f64));
+            self.state.storage().set_alarm(ScheduledTime::new(when)).await?;
         }
         Ok(())
     }
