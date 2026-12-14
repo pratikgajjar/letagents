@@ -439,6 +439,8 @@ impl Mailbox {
         }
         let count: Count = self.sql().exec("SELECT COUNT(*) AS n FROM msgs", None)?.one()?;
         if count.n >= MAX_STORED {
+            // Mailboxes from before the alarm fix hold an alarm decades away: a send to a full one moves it.
+            self.schedule_cleanup().await?;
             return json(507, serde_json::json!({ "error": "mailbox full" }));
         }
         let seq: Seq = self
@@ -703,7 +705,9 @@ impl Mailbox {
         let at = oldest.ts.map_or(idle_at, |ts| idle_at.min(ts + TTL_MS)) + 60_000;
         let at = at.max(now_ms() + 60_000);
         if self.state.storage().get_alarm().await? != Some(at) {
-            self.state.storage().set_alarm(at).await?;
+            // A plain i64 is an offset from now in workers-rs (ScheduledTime::from), not a time: pass a Date.
+            let when = js_sys::Date::new(&wasm_bindgen::JsValue::from_f64(at as f64));
+            self.state.storage().set_alarm(ScheduledTime::new(when)).await?;
         }
         Ok(())
     }
