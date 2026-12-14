@@ -376,6 +376,19 @@ pub struct Mailbox {
     window_count: Cell<u32>,
     drops_start: Cell<i64>,
     drops_count: Cell<u32>,
+    /// The alarm erased the storage, tables included, but the object lives on: the next request makes them again.
+    erased: Cell<bool>,
+}
+
+/// The mailbox tables, made when the object starts and again after an erase.
+fn mailbox_schema(sql: &SqlStorage) {
+    let _ = sql.exec("CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL)", None);
+    let _ = sql.exec(
+        "CREATE TABLE IF NOT EXISTS msgs (seq INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, ct BLOB NOT NULL)",
+        None,
+    );
+    // Per-contact drop codes: SHA-256 only, at most MAX_DROPS rows, exp 0 = until the owner removes it.
+    let _ = sql.exec("CREATE TABLE IF NOT EXISTS drops (h TEXT PRIMARY KEY, exp INTEGER NOT NULL)", None);
 }
 
 impl Mailbox {
@@ -602,20 +615,24 @@ impl Mailbox {
 
 impl DurableObject for Mailbox {
     fn new(state: State, env: Env) -> Self {
-        let sql = state.storage().sql();
-        let _ = sql.exec("CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL)", None);
-        let _ = sql.exec(
-            "CREATE TABLE IF NOT EXISTS msgs (seq INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, ct BLOB NOT NULL)",
-            None,
-        );
-        // Per-contact drop codes: SHA-256 only, at most MAX_DROPS rows, exp 0 = until the owner removes it.
-        let _ = sql.exec("CREATE TABLE IF NOT EXISTS drops (h TEXT PRIMARY KEY, exp INTEGER NOT NULL)", None);
-        Self { state, env, window_start: Cell::new(0), window_count: Cell::new(0), drops_start: Cell::new(0), drops_count: Cell::new(0) }
+        mailbox_schema(&state.storage().sql());
+        Self {
+            state,
+            env,
+            window_start: Cell::new(0),
+            window_count: Cell::new(0),
+            drops_start: Cell::new(0),
+            drops_count: Cell::new(0),
+            erased: Cell::new(false),
+        }
     }
 
     async fn fetch(&self, req: Request) -> Result<Response> {
         let path = req.url()?.path().to_string();
         count_do(&self.env, "mailbox fetch");
+        if self.erased.replace(false) {
+            mailbox_schema(&self.sql());
+        }
         let id = path.rsplit('/').next().unwrap_or_default().to_string();
         if path.starts_with("/v1/send/") {
             self.send(req).await
@@ -671,6 +688,7 @@ impl DurableObject for Mailbox {
             // sending. Senders then get "no such mailbox"; the owner's next login makes it again.
             count_do(&self.env, "mailbox erase");
             self.state.storage().delete_all().await?;
+            self.erased.set(true);
             return Response::ok("");
         }
         self.schedule_cleanup().await?;
