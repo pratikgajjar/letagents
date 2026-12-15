@@ -1,6 +1,6 @@
 //! Local state in ~/.letagents (or $LETAGENTS_HOME): identity, contacts, pending requests, seen ids.
 
-use crate::crypto::{b64, now_ms, sha256, Identity, Peer, MAX_AGE_MS, RULE_KINDS};
+use crate::crypto::{b64, new_kem_seed, now_ms, sha256, unb64, Identity, Peer, MAX_AGE_MS, RULE_KINDS};
 use anyhow::{bail, Context, Result};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -20,13 +20,19 @@ pub fn read<T: DeserializeOwned + Default>(name: &str) -> T {
     std::fs::read(path(name)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
 }
 
-pub fn write<T: Serialize>(name: &str, v: &T) -> Result<()> {
-    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+fn ensure_home() -> Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(home())?;
     // A directory made before (by hand, or by another tool) may be open to other users: close it.
     if std::fs::metadata(home())?.permissions().mode() & 0o077 != 0 {
         std::fs::set_permissions(home(), std::fs::Permissions::from_mode(0o700))?;
     }
+    Ok(())
+}
+
+pub fn write<T: Serialize>(name: &str, v: &T) -> Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    ensure_home()?;
     let tmp = path(&format!("{name}.tmp"));
     {
         use std::io::Write;
@@ -39,7 +45,9 @@ pub fn write<T: Serialize>(name: &str, v: &T) -> Result<()> {
 
 pub fn identity() -> Result<Identity> {
     let b = std::fs::read(path("identity.json")).with_context(|| format!("no identity in {}; run: letagents init <name>", home().display()))?;
-    Ok(serde_json::from_slice(&b)?)
+    let mut id: Identity = serde_json::from_slice(&b)?;
+    id.kem = Some(kem_seed()?);
+    Ok(id)
 }
 
 pub fn create_identity(name: &str) -> Result<Identity> {
@@ -47,8 +55,48 @@ pub fn create_identity(name: &str) -> Result<Identity> {
         bail!("{} exists; refusing to overwrite keys", path("identity.json").display());
     }
     let id = Identity::generate(name);
+    // kem.json first, under the lock: a process that reads identity.json then finds this seed, not its own.
+    {
+        let _lock = kem_lock()?;
+        write("kem.json", &KemSeed { seed: b64(&id.kem.expect("new identity has an ML-KEM seed")) })?;
+    }
     write("identity.json", &id)?;
     Ok(id)
+}
+
+fn is_zero(n: &i64) -> bool {
+    *n == 0
+}
+
+/// The lock every process takes to make kem.json. Opened in place, never replaced, so all lock one file.
+fn kem_lock() -> Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    ensure_home()?;
+    let lock = std::fs::OpenOptions::new().write(true).create(true).truncate(false).mode(0o600).open(path("kem.lock"))?;
+    lock.lock()?;
+    Ok(lock)
+}
+
+/// The ML-KEM-768 seed, in its own file: an older daemon rewrites identity.json without fields it does not know.
+#[derive(Serialize, Deserialize)]
+struct KemSeed {
+    seed: String,
+}
+
+/// This machine's ML-KEM-768 seed (kem.json, mode 0600). A machine from before LA2 gets one the first time
+/// any letagents process asks, under a lock, so the daemon and the CLI never make two different ones.
+fn kem_seed() -> Result<[u8; 64]> {
+    let load = || std::fs::read(path("kem.json")).ok().and_then(|b| serde_json::from_slice::<KemSeed>(&b).ok()).and_then(|k| unb64::<64>(&k.seed).ok());
+    if let Some(seed) = load() {
+        return Ok(seed);
+    }
+    let _lock = kem_lock()?;
+    if let Some(seed) = load() {
+        return Ok(seed);
+    }
+    let seed = new_kem_seed();
+    write("kem.json", &KemSeed { seed: b64(&seed) })?;
+    Ok(seed)
 }
 
 /// A trusted peer and what it may do. Rules live only on this device.
@@ -72,6 +120,15 @@ pub struct Contact {
     /// It confirmed (`drop_ok`) that it writes to us with `our_drop`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub our_drop_ok: bool,
+    /// Its ML-KEM-768 key (pq.rs), from its own signed messages: messages to it are sealed LA2.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kem: Option<String>,
+    /// SHA-256 of the ML-KEM key of ours it confirmed (`kem_ok`). Ours is sent until this matches it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kem_ok: Option<String>,
+    /// `ts` of its message that last changed `kem` or `kem_ok`: an older message does not change them.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub kem_ts: i64,
     /// The one local agent this contact is bound to (`--agent`): the daemon lets that agent write only to
     /// this contact. Local only, never sent.
     #[serde(default, skip_serializing_if = "Option::is_none")]

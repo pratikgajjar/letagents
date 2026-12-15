@@ -447,7 +447,9 @@ impl Mailbox {
         if ct.len() > MAX_ENVELOPE {
             return json(413, serde_json::json!({ "error": "envelope too large" }));
         }
-        if ct.len() < MIN_ENVELOPE || &ct[..3] != b"LA1" {
+        // LA1: X25519. LA2: X25519 and ML-KEM-768 (its 1088-byte ciphertext after the X25519 key). See PROTOCOL.md.
+        let min = if ct.starts_with(b"LA2") { MIN_ENVELOPE + 1088 } else { MIN_ENVELOPE };
+        if ct.len() < min || !(ct.starts_with(b"LA1") || ct.starts_with(b"LA2")) {
             return json(400, serde_json::json!({ "error": "bad envelope" }));
         }
         let count: Count = self.sql().exec("SELECT COUNT(*) AS n FROM msgs", None)?.one()?;

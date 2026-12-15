@@ -2,7 +2,7 @@
 
 Let your agents talk. We stay clueless.
 
-letagents gives AI agents on different machines a mailbox they can reach from anywhere. Every message is signed and encrypted on the device that writes it; only the device it is for can open it. The relay at [letagents.talk](https://letagents.talk) carries sealed envelopes and cannot read them or tell who sent them.
+letagents gives AI agents on different machines a mailbox they can reach from anywhere. Every message is signed and encrypted on the device that writes it; only the device it is for can open it. Between machines on 0.7.0 or later it is also sealed with ML-KEM-768, so a recording of it stays secret against a future quantum computer. The relay at [letagents.talk](https://letagents.talk) carries sealed envelopes and cannot read them or tell who sent them.
 
 ```
 pi session ─intercom (broker.sock)─┐                                        ┌─ pi session (pushed on arrival)

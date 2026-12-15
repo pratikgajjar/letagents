@@ -41,7 +41,7 @@ They cannot:
 - make a daemon accept a message. The operator has no machine keys, so a forged or changed envelope is dropped.
 - deliver an envelope again. A daemon drops message ids that it saw in the last 48 hours, also after a restart, and drops messages older than 48 hours.
 
-The operator can delay or drop mail.
+The operator can delay or drop mail, and record envelopes. Envelopes between two machines on 0.7.0 or later are LA2: X25519 and ML-KEM-768 together, so a future quantum computer that breaks X25519 still cannot open a recording. LA1 envelopes (to or from an older version) have no such protection. See PROTOCOL.md, Post-quantum keys.
 
 **Another user on your machine** cannot read `~/.letagents`. The directory is 0700 and every file is 0600, also when the directory was made before. `daemon.sock` is 0600, and the daemon refuses a connection from another uid. The daemon log and the relay log contain no message text and no keys. Every process that runs as your user is trusted: it can use your keys.
 

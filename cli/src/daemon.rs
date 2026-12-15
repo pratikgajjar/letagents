@@ -1051,6 +1051,11 @@ async fn inbound(hub: Arc<Hub>, inner: Inner, sender: Peer) {
     if let Ok((contact, _)) = store::contact_of(&sender) {
         hub.heard(&contact, inner.ts);
         let learned = drops::learn(&sender, &inner);
+        // Its ML-KEM key, new to us, from a message we do not answer: answer with a list, so it hears that we
+        // have it (`kem_ok`) and stops sending it.
+        if crate::pq::learn(&sender, &inner) && !learned.new_code && !matches!(inner.kind.as_str(), "list" | "send" | "ask") {
+            let _ = request_roster(&hub, &contact, Why::Now).await;
+        }
         if learned.rotated {
             log("drop codes: every contact has its own code; replaced the shared code");
             tokio::spawn(refresh_drops(false));

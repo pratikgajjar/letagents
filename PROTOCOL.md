@@ -9,6 +9,7 @@ Each device generates, locally:
 - `sig`: an Ed25519 key pair. Signs every message and every mailbox login.
 - `box`: an X25519 key pair. Receives encrypted messages.
 - `drop`: 16 random bytes, the shared drop code. Only holders of a drop code can drop mail (see Drop codes).
+- `kem`: an ML-KEM-768 key pair (FIPS 203) from a 64-byte random seed, kept in `kem.json`. Receives LA2 envelopes (see Post-quantum keys). It is not in the address: contacts get it inside signed messages.
 
 Mailbox id = base64url(sig public key), 43 characters.
 
@@ -22,9 +23,9 @@ Safety number = base32 of the first 20 bytes of SHA-256(sig pub ‖ box pub), in
 
 ## Message
 
-`inner` (JSON): `{v:1, from:<sender address without drop>, to:<recipient id>, ts, id:<uuid>, kind, reply_to?, from_agent?, to_agent?, invite?, drop?, drop_ok?, body}`
+`inner` (JSON): `{v:1, from:<sender address without drop>, to:<recipient id>, ts, id:<uuid>, kind, reply_to?, from_agent?, to_agent?, invite?, drop?, drop_ok?, kem?, kem_ok?, body}`
 
-`drop` and `drop_ok` may be on any kind (see Drop codes).
+`drop` and `drop_ok` may be on any kind (see Drop codes), and so may `kem` and `kem_ok` (see Post-quantum keys). Receivers ignore fields they do not know.
 
 `from_agent` names the sending agent on the sender's machine; the sender's device key vouches for it. `to_agent` names the target agent on the recipient's machine (v0.2 called it `session`; it is still accepted). Agent addresses are written `<machine>/<agent>`.
 
@@ -47,6 +48,21 @@ Groups are local: the sender seals one copy per member.
 5. `ct = AES-256-GCM(key, nonce = 12 random bytes, plain, aad = "letagents-v1" ‖ recipient id)`.
 6. Envelope = `"LA1" ‖ eph.pub (32) ‖ nonce (12) ‖ ct`.
 
+LA2, to a contact whose ML-KEM key we have: X25519 and ML-KEM-768 together, so an envelope stays secret while either holds. Recorded LA2 envelopes stay secret against a future quantum computer that breaks X25519.
+
+1. `eph` as above; `(kem_ct, kem_ss)` = ML-KEM-768 encapsulation to the recipient's `kem` key (`kem_ct` 1088 bytes, `kem_ss` 32).
+2. `sig = Ed25519(sender.sig, "letagents-msg-v2\n" ‖ eph.pub ‖ SHA-256(kem_ct) ‖ "\n" ‖ inner_json)`.
+3. `plain` as above.
+4. `key = HKDF-SHA256(ikm = X25519(eph.priv, recipient.box) ‖ kem_ss, salt = eph.pub ‖ recipient.box ‖ SHA-256(kem_ct), info = "letagents-v2 x25519+ml-kem-768 aes-256-gcm")`.
+5. `ct = AES-256-GCM(key, nonce = 12 random bytes, plain, aad = "letagents-v2" ‖ recipient id)`.
+6. Envelope = `"LA2" ‖ eph.pub (32) ‖ kem_ct (1088) ‖ nonce (12) ‖ ct`.
+
+## Post-quantum keys
+
+- Every message carries `kem_ok` = base64url(SHA-256(the ML-KEM key the sender seals to the recipient with)) once it has one, and, until the recipient's `kem_ok` matches the sender's own key, `kem` = the sender's ML-KEM-768 encapsulation key (base64url, 1184 bytes). A receiver applies `kem` and `kem_ok` only from a verified, known contact, and only to that contact's own entry. It takes `kem_ok` as sent, absent included, so a contact that lost our key gets it again. A verified message with neither field comes from a sender without LA2 (an older version, or its older daemon still running): the receiver forgets that contact's key and seals LA1 to it again. A message older than the one that last changed these fields does not change them.
+- A sender seals LA2 to a contact once it has that contact's key, and LA1 otherwise. A version from before LA2 never sends a key, so it keeps getting LA1, which it reads. A machine that gets a contact's key from a message it does not answer sends a `list`, so its `kem_ok` goes back at once.
+- A machine from before LA2 makes its seed the first time a newer version runs. A new or changed key goes out again in every message until the contact confirms it.
+
 ## Drop codes
 
 A drop code lets its holder put envelopes in a mailbox; it says nothing about who the holder is. Each machine gives each contact a drop code of its own, so removing a contact can stop its mail at the relay.
@@ -63,7 +79,7 @@ A drop code lets its holder put envelopes in a mailbox; it says nothing about wh
 
 A plain-HTTP request (as Cloudflare's edge reports it: `x-forwarded-proto` or `cf-visitor`) gets `301` to https for pages and `403 {error:"use https"}` for `/v1/`.
 
-- `POST /v1/send/<id>`, header `x-la-drop: <drop code>`, body = envelope → `202`. Accepted if SHA-256 of the code is the shared hash or a live per-contact hash; else `404`. No sender authentication: the relay never learns who sent it.
+- `POST /v1/send/<id>`, header `x-la-drop: <drop code>`, body = envelope (`LA1` or `LA2`) → `202`. Accepted if SHA-256 of the code is the shared hash or a live per-contact hash; else `404`. No sender authentication: the relay never learns who sent it.
 - `GET /v1/inbox/<id>?ts&drop_hash&sig`: with `Upgrade: websocket`, live delivery of `{t:"msg",seq,ct}` frames, then `{t:"ready",drops}`; the client answers `{t:"ack",seq}`, and `{t:"ping"}` is answered `{t:"pong"}` by the runtime. Without upgrade, returns `{msgs:[{seq,ct}],drops}` (up to 100 messages; `drops` = live per-contact codes).
   `sig` = Ed25519 over `"letagents-inbox-v1\n" ‖ host ‖ "\n" ‖ id ‖ "\n" ‖ ts ‖ "\n" ‖ drop_hash`. `ts` must be within 2 minutes and newer than the last login. The login sets `drop_hash` = base64url(SHA-256(drop)).
 - `POST /v1/ack/<id>?ts&seqs&sig`: deletes delivered envelopes. `sig` over `"letagents-ack-v1\n" ‖ host ‖ "\n" ‖ id ‖ "\n" ‖ ts ‖ "\n" ‖ seqs`.
@@ -88,7 +104,8 @@ Routing on the receiver: a `send` or `ask` goes to `to_agent`. With no `to_agent
 
 ## Known limits of v1
 
-- No forward secrecy for the recipient: a stolen `box` key decrypts recorded past envelopes. Planned: a per-contact ratchet.
+- No forward secrecy for the recipient: a stolen `box` key decrypts recorded past LA1 envelopes, and a stolen `box` and `kem` key past LA2 ones. Planned: a per-contact ratchet.
+- Post-quantum only for secrecy, and only between two machines on a version with LA2: LA1 envelopes recorded now can be read by a future quantum computer. Signatures (Ed25519), the safety number and the ML-KEM key exchange rest on Ed25519, which such a computer could forge later; that does not open recorded envelopes.
 - Timing and IP metadata are visible to the relay.
 - The relay sees which drop code each envelope used, so it can tell a mailbox's senders apart (sender 1, sender 2) without learning who they are. With one shared code it could not.
 - While a contact runs a version without drop codes, the shared code stays valid, so a removed contact that knows it can still drop mail until the shared code is replaced.

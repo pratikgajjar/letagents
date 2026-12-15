@@ -5,6 +5,7 @@ mod crypto;
 mod daemon;
 mod drops;
 mod events;
+mod pq;
 mod intercom;
 mod mcp;
 mod relay;
@@ -282,7 +283,8 @@ pub async fn compose_and_send(
         ..Default::default()
     };
     drops::stamp(&mut inner, &c);
-    relay::deliver(&to, seal(me, &to, &inner)?).await?;
+    pq::stamp(me, &mut inner, &c);
+    relay::deliver(&to, seal(me, &to, c.kem.as_deref(), &inner)?).await?;
     Ok(inner.id)
 }
 
@@ -307,7 +309,8 @@ async fn send_hello(me: &Identity, contact: &str) -> Result<(Peer, Contact)> {
         ..Default::default()
     };
     drops::stamp(&mut inner, &c);
-    relay::deliver(&to, seal(me, &to, &inner)?).await?;
+    pq::stamp(me, &mut inner, &c);
+    relay::deliver(&to, seal(me, &to, c.kem.as_deref(), &inner)?).await?;
     Ok((to, c))
 }
 
@@ -354,12 +357,10 @@ fn add_contact(name: &str, address: &str, allow: &str, session: Option<String>) 
     let rules = all.get(name).map(|c| c.rules.clone()).unwrap_or_default();
     let (bind, note) = all.get(name).map(|c| (c.bind.clone(), c.note.clone())).unwrap_or_default();
     // The same machine again keeps the drop code we gave it; a different one gets a new code later.
-    let (our_drop, our_drop_ok) = all
-        .get(name)
-        .filter(|c| Peer::parse(&c.address).is_ok_and(|o| o.same_keys(&p)))
-        .map(|c| (c.our_drop.clone(), c.our_drop_ok))
-        .unwrap_or_default();
-    all.insert(name.into(), Contact { address, allow: parse_allow(allow)?, session, added: now_ms(), rules, invite, our_drop, our_drop_ok, bind, note });
+    // So does the ML-KEM key it sent us, and its confirmation of ours (pq.rs).
+    let same = all.get(name).filter(|c| Peer::parse(&c.address).is_ok_and(|o| o.same_keys(&p))).cloned().unwrap_or_default();
+    let (our_drop, our_drop_ok, kem, kem_ok, kem_ts) = (same.our_drop, same.our_drop_ok, same.kem, same.kem_ok, same.kem_ts);
+    all.insert(name.into(), Contact { address, allow: parse_allow(allow)?, session, added: now_ms(), rules, invite, our_drop, our_drop_ok, kem, kem_ok, kem_ts, bind, note });
     store::write("contacts.json", &all)?;
     Ok(p)
 }
@@ -373,6 +374,7 @@ fn print_msg(me: &Identity, env: &[u8], seen: &mut Seen) {
             let _ = store::write("seen.json", seen);
             if store::contact_of(&sender).is_ok() {
                 drops::learn(&sender, &inner);
+                pq::learn(&sender, &inner);
             }
             let from_agent = inner.from_agent.clone().unwrap_or_else(|| "agent".into());
             let to = inner.to_agent.clone().unwrap_or_else(|| "*".into());
@@ -484,7 +486,9 @@ async fn main() -> Result<()> {
                     let p = Peer::parse(&c.address)?;
                     let bound = c.bind.map(|b| format!("  bound={}{}", b.agent, if b.exclusive { " (exclusive)" } else { "" })).unwrap_or_default();
                     let note = c.note.map(|t| format!("  note: {t}")).unwrap_or_default();
-                    println!("{n:<16} {}  allow={}  rules={}{bound}{note}", p.safety_number(), c.allow.join(","), c.rules.len());
+                    // pq: we have its ML-KEM key, so what we send it is sealed LA2 (PROTOCOL.md, Post-quantum keys).
+                    let pq = if c.kem.is_some() { "  pq" } else { "" };
+                    println!("{n:<16} {}  allow={}  rules={}{pq}{bound}{note}", p.safety_number(), c.allow.join(","), c.rules.len());
                 }
                 Ok(())
             }
