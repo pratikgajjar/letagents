@@ -138,7 +138,7 @@ Events must be emitted only after envelope decryption/signature verification, re
 
 **Why:** forward secrecy protects recorded traffic after a key is stolen. A stolen key here means the machine itself is compromised, and then the attacker can already read the agents' plaintext, sessions and files. Rotation or a ratchet would add per-contact state and failure modes for little real protection.
 
-**Keep true:** keys stay on the machine. Do not sync, back up or copy `~/.letagents/identity.json`.
+**Keep true:** keys stay on the machine. Do not sync, back up or copy `~/.letagents/identity.json` or `~/.letagents/kem.json`.
 
 **Revisit when:** keys must leave the machine (backup, sync, multi-device), or agents exchange data that must stay secret after a device compromise.
 

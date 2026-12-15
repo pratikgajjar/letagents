@@ -1,6 +1,6 @@
 //! Local state in ~/.letagents (or $LETAGENTS_HOME): identity, contacts, pending requests, seen ids.
 
-use crate::crypto::{b64, now_ms, sha256, Identity, Peer, MAX_AGE_MS, RULE_KINDS};
+use crate::crypto::{b64, new_kem_seed, now_ms, sha256, unb64, Identity, Peer, MAX_AGE_MS, RULE_KINDS};
 use anyhow::{bail, Context, Result};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -39,7 +39,9 @@ pub fn write<T: Serialize>(name: &str, v: &T) -> Result<()> {
 
 pub fn identity() -> Result<Identity> {
     let b = std::fs::read(path("identity.json")).with_context(|| format!("no identity in {}; run: letagents init <name>", home().display()))?;
-    Ok(serde_json::from_slice(&b)?)
+    let mut id: Identity = serde_json::from_slice(&b)?;
+    id.kem = Some(kem_seed()?);
+    Ok(id)
 }
 
 pub fn create_identity(name: &str) -> Result<Identity> {
@@ -48,7 +50,32 @@ pub fn create_identity(name: &str) -> Result<Identity> {
     }
     let id = Identity::generate(name);
     write("identity.json", &id)?;
+    write("kem.json", &KemSeed { seed: b64(&id.kem.expect("new identity has an ML-KEM seed")) })?;
     Ok(id)
+}
+
+/// The ML-KEM-768 seed, in its own file: an older daemon rewrites identity.json without fields it does not know.
+#[derive(Serialize, Deserialize)]
+struct KemSeed {
+    seed: String,
+}
+
+/// This machine's ML-KEM-768 seed (kem.json, mode 0600). A machine from before LA2 gets one the first time
+/// any letagents process asks, under a lock, so the daemon and the CLI never make two different ones.
+fn kem_seed() -> Result<[u8; 64]> {
+    let load = || std::fs::read(path("kem.json")).ok().and_then(|b| serde_json::from_slice::<KemSeed>(&b).ok()).and_then(|k| unb64::<64>(&k.seed).ok());
+    if let Some(seed) = load() {
+        return Ok(seed);
+    }
+    use std::os::unix::fs::OpenOptionsExt;
+    let lock = std::fs::OpenOptions::new().write(true).create(true).truncate(false).mode(0o600).open(path("kem.lock"))?;
+    lock.lock()?;
+    if let Some(seed) = load() {
+        return Ok(seed);
+    }
+    let seed = new_kem_seed();
+    write("kem.json", &KemSeed { seed: b64(&seed) })?;
+    Ok(seed)
 }
 
 /// A trusted peer and what it may do. Rules live only on this device.
@@ -72,6 +99,12 @@ pub struct Contact {
     /// It confirmed (`drop_ok`) that it writes to us with `our_drop`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub our_drop_ok: bool,
+    /// Its ML-KEM-768 key (pq.rs), from its own signed messages: messages to it are sealed LA2.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kem: Option<String>,
+    /// SHA-256 of the ML-KEM key of ours it confirmed (`kem_ok`). Ours is sent until this matches it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kem_ok: Option<String>,
     /// The one local agent this contact is bound to (`--agent`): the daemon lets that agent write only to
     /// this contact. Local only, never sent.
     #[serde(default, skip_serializing_if = "Option::is_none")]

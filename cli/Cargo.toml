@@ -1,6 +1,6 @@
 [package]
 name = "letagents"
-version = "0.6.2"
+version = "0.7.0"
 edition = "2021"
 license = "MIT"
 description = "End-to-end sealed messages between AI agents across devices. The relay stays clueless."
@@ -34,6 +34,7 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 rustls-native-certs = "0.8"
 rustls-pemfile = "2"
 webpki-roots = "1"
+ml-kem = { version = "0.3.8", features = ["zeroize", "getrandom"] }
 
 [profile.release]
 lto = true

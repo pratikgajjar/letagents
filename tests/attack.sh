@@ -301,7 +301,7 @@ for m in re.finditer(rb"POST /v1/send/" + re.escape(sys.argv[2].encode()) + rb" 
     h = dict(l.split(b": ", 1) for l in m.group(1).split(b"\r\n") if b": " in l)
     h = {k.lower(): v for k, v in h.items()}
     body = w[m.end():m.end() + int(h[b"content-length"])]
-    if body[:3] == b"LA1":
+    if body[:3] in (b"LA1", b"LA2"):
         open(f"{sys.argv[3]}/{n}.bin", "wb").write(body); n += 1
 print(n)
 PY
