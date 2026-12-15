@@ -54,7 +54,8 @@ fn apply(c: &mut Contact, inner: &Inner) -> (bool, bool) {
     c.kem_ok = inner.kem_ok.clone();
     let changed = (&c.kem, &c.kem_ok) != (&before.0, &before.1);
     if changed {
-        c.kem_ts = inner.ts;
+        // Our clock at most: a contact whose clock ran ahead and was then set right is not frozen out.
+        c.kem_ts = inner.ts.min(crate::crypto::now_ms());
     }
     (changed, changed && c.kem.is_some() && c.kem != before.0)
 }
@@ -120,6 +121,18 @@ mod tests {
         let mut m = Inner { v: 1, from: a.peer().address(false), to: b.id(), ts: now_ms(), id: "x".into(), kind: "send".into(), ..Default::default() };
         stamp(&a, &mut m, &a_has_b);
         assert!(open(&old_b, &seal(&a, &b.peer(), a_has_b.kem.as_deref(), &m).unwrap()).is_ok());
+    }
+
+    /// A contact whose clock ran an hour ahead, then was set right: its next changes still apply.
+    #[test]
+    fn a_clock_that_ran_ahead_does_not_freeze_the_fields() {
+        let (a, b) = (Identity::generate("a"), Identity::generate("b"));
+        let mut a_has_b = Contact::default();
+        let ahead = Inner { v: 1, from: b.peer().address(false), to: a.id(), ts: now_ms() + 3_600_000, id: "ahead".into(), kind: "send".into(), kem: b.kem_public(), ..Default::default() };
+        assert!(apply(&mut a_has_b, &ahead).0);
+        let fixed = Inner { ts: now_ms(), id: "fixed".into(), kem: None, kem_ok: None, ..ahead };
+        assert!(apply(&mut a_has_b, &fixed).0);
+        assert!(a_has_b.kem.is_none());
     }
 
     /// Two contacts on this version: the first message is LA1 and carries the key; once each has the other's
