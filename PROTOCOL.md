@@ -59,7 +59,7 @@ LA2, to a contact whose ML-KEM key we have: X25519 and ML-KEM-768 together, so a
 
 ## Post-quantum keys
 
-- Every message carries `kem_ok` = base64url(SHA-256(the ML-KEM key the sender seals to the recipient with)) once it has one, and, until the recipient's `kem_ok` matches the sender's own key, `kem` = the sender's ML-KEM-768 encapsulation key (base64url, 1184 bytes). A receiver applies `kem` and `kem_ok` only from a verified, known contact, and only to that contact's own entry.
+- Every message carries `kem_ok` = base64url(SHA-256(the ML-KEM key the sender seals to the recipient with)) once it has one, and, until the recipient's `kem_ok` matches the sender's own key, `kem` = the sender's ML-KEM-768 encapsulation key (base64url, 1184 bytes). A receiver applies `kem` and `kem_ok` only from a verified, known contact, and only to that contact's own entry. It takes `kem_ok` as sent, absent included, so a contact that lost our key gets it again. A verified message with neither field comes from a sender without LA2 (an older version, or its older daemon still running): the receiver forgets that contact's key and seals LA1 to it again. A message older than the one that last changed these fields does not change them.
 - A sender seals LA2 to a contact once it has that contact's key, and LA1 otherwise. A version from before LA2 never sends a key, so it keeps getting LA1, which it reads. A machine that gets a contact's key from a message it does not answer sends a `list`, so its `kem_ok` goes back at once.
 - A machine from before LA2 makes its seed the first time a newer version runs. A new or changed key goes out again in every message until the contact confirms it.
 

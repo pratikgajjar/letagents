@@ -359,8 +359,8 @@ fn add_contact(name: &str, address: &str, allow: &str, session: Option<String>) 
     // The same machine again keeps the drop code we gave it; a different one gets a new code later.
     // So does the ML-KEM key it sent us, and its confirmation of ours (pq.rs).
     let same = all.get(name).filter(|c| Peer::parse(&c.address).is_ok_and(|o| o.same_keys(&p))).cloned().unwrap_or_default();
-    let (our_drop, our_drop_ok, kem, kem_ok) = (same.our_drop, same.our_drop_ok, same.kem, same.kem_ok);
-    all.insert(name.into(), Contact { address, allow: parse_allow(allow)?, session, added: now_ms(), rules, invite, our_drop, our_drop_ok, kem, kem_ok, bind, note });
+    let (our_drop, our_drop_ok, kem, kem_ok, kem_ts) = (same.our_drop, same.our_drop_ok, same.kem, same.kem_ok, same.kem_ts);
+    all.insert(name.into(), Contact { address, allow: parse_allow(allow)?, session, added: now_ms(), rules, invite, our_drop, our_drop_ok, kem, kem_ok, kem_ts, bind, note });
     store::write("contacts.json", &all)?;
     Ok(p)
 }

@@ -20,13 +20,19 @@ pub fn read<T: DeserializeOwned + Default>(name: &str) -> T {
     std::fs::read(path(name)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
 }
 
-pub fn write<T: Serialize>(name: &str, v: &T) -> Result<()> {
-    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+fn ensure_home() -> Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(home())?;
     // A directory made before (by hand, or by another tool) may be open to other users: close it.
     if std::fs::metadata(home())?.permissions().mode() & 0o077 != 0 {
         std::fs::set_permissions(home(), std::fs::Permissions::from_mode(0o700))?;
     }
+    Ok(())
+}
+
+pub fn write<T: Serialize>(name: &str, v: &T) -> Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    ensure_home()?;
     let tmp = path(&format!("{name}.tmp"));
     {
         use std::io::Write;
@@ -49,9 +55,26 @@ pub fn create_identity(name: &str) -> Result<Identity> {
         bail!("{} exists; refusing to overwrite keys", path("identity.json").display());
     }
     let id = Identity::generate(name);
+    // kem.json first, under the lock: a process that reads identity.json then finds this seed, not its own.
+    {
+        let _lock = kem_lock()?;
+        write("kem.json", &KemSeed { seed: b64(&id.kem.expect("new identity has an ML-KEM seed")) })?;
+    }
     write("identity.json", &id)?;
-    write("kem.json", &KemSeed { seed: b64(&id.kem.expect("new identity has an ML-KEM seed")) })?;
     Ok(id)
+}
+
+fn is_zero(n: &i64) -> bool {
+    *n == 0
+}
+
+/// The lock every process takes to make kem.json. Opened in place, never replaced, so all lock one file.
+fn kem_lock() -> Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    ensure_home()?;
+    let lock = std::fs::OpenOptions::new().write(true).create(true).truncate(false).mode(0o600).open(path("kem.lock"))?;
+    lock.lock()?;
+    Ok(lock)
 }
 
 /// The ML-KEM-768 seed, in its own file: an older daemon rewrites identity.json without fields it does not know.
@@ -67,9 +90,7 @@ fn kem_seed() -> Result<[u8; 64]> {
     if let Some(seed) = load() {
         return Ok(seed);
     }
-    use std::os::unix::fs::OpenOptionsExt;
-    let lock = std::fs::OpenOptions::new().write(true).create(true).truncate(false).mode(0o600).open(path("kem.lock"))?;
-    lock.lock()?;
+    let _lock = kem_lock()?;
     if let Some(seed) = load() {
         return Ok(seed);
     }
@@ -105,6 +126,9 @@ pub struct Contact {
     /// SHA-256 of the ML-KEM key of ours it confirmed (`kem_ok`). Ours is sent until this matches it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kem_ok: Option<String>,
+    /// `ts` of its message that last changed `kem` or `kem_ok`: an older message does not change them.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub kem_ts: i64,
     /// The one local agent this contact is bound to (`--agent`): the daemon lets that agent write only to
     /// this contact. Local only, never sent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
