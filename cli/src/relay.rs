@@ -218,19 +218,30 @@ fn auth_host() -> String {
 }
 
 /// Drop a sealed envelope into `to`'s mailbox. Anonymous: only the drop secret is presented.
+/// Over a rate limit (429) it waits as `retry-after` asks (30 s without one, at most 30 s) and tries once more
+/// (PROTOCOL.md): the per-mailbox limit counts a minute.
 pub async fn deliver(to: &Peer, envelope: Vec<u8>) -> Result<()> {
     let drop = to.drop.context("contact address has no drop secret; ask them for their full address")?;
-    let r = http_client()?
-        .post(format!("{}/v1/send/{}", relay_url(), to.id()))
-        .header("x-la-drop", b64(&drop))
-        .header("content-type", "application/octet-stream")
-        .body(envelope)
-        .send()
-        .await?;
-    if r.status().as_u16() != 202 {
+    for attempt in 0..2 {
+        let r = http_client()?
+            .post(format!("{}/v1/send/{}", relay_url(), to.id()))
+            .header("x-la-drop", b64(&drop))
+            .header("content-type", "application/octet-stream")
+            .body(envelope.clone())
+            .send()
+            .await?;
+        let status = r.status().as_u16();
+        if status == 202 {
+            return Ok(());
+        }
+        if status == 429 && attempt == 0 {
+            let wait = r.headers().get("retry-after").and_then(|v| v.to_str().ok()?.parse::<u64>().ok()).unwrap_or(30).min(30);
+            tokio::time::sleep(Duration::from_secs(wait)).await;
+            continue;
+        }
         bail!("relay refused: {} {}", r.status(), r.text().await.unwrap_or_default());
     }
-    Ok(())
+    bail!("relay refused: 429 Too Many Requests")
 }
 
 /// Replace this mailbox's drop-code table at the relay (drops.rs). `body` is the JSON table; it is signed as is.
