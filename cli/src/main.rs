@@ -408,9 +408,22 @@ fn print_json(v: &serde_json::Value) -> Result<()> {
     Ok(())
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
-    match Cli::parse().cmd {
+/// `#[tokio::main]` started one worker thread per core in every process: on a 16-core box the daemon and each
+/// session's `letagents mcp` had 17 threads, and htop listed every one as its own `letagents` line. The daemon
+/// gets 2 workers and every other command 1; at most 8 blocking threads (stdin holds one), idle ones exit.
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    let workers = if matches!(cli.cmd, Cmd::Daemon { .. }) { 2 } else { 1 };
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(workers).max_blocking_threads(8).enable_all().build()?;
+    let r = rt.block_on(run(cli));
+    // A plain drop waits for blocking tasks forever, and the stdin reader of `letagents mcp` never returns
+    // unless stdin closes: an error exit would leave the process running with no session.
+    rt.shutdown_timeout(std::time::Duration::from_secs(1));
+    r
+}
+
+async fn run(cli: Cli) -> Result<()> {
+    match cli.cmd {
         Cmd::Init { name } => {
             store::create_identity(&name)?;
             whoami()
