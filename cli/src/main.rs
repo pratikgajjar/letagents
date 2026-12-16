@@ -130,6 +130,10 @@ enum Cmd {
         /// Never gets other agents' mail: senders must name an agent.
         #[arg(long, alias = "target")]
         notify: Option<String>,
+        /// Stay off the pi-intercom broker: local agents reach the daemon through daemon.sock only
+        /// (a router such as Sova takes their mail)
+        #[arg(long)]
+        no_intercom: bool,
     },
     /// Install, remove or show the background service (launchd on macOS, systemd --user on Linux)
     Service {
@@ -408,9 +412,22 @@ fn print_json(v: &serde_json::Value) -> Result<()> {
     Ok(())
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
-    match Cli::parse().cmd {
+/// `#[tokio::main]` started one worker thread per core in every process: on a 16-core box the daemon and each
+/// session's `letagents mcp` had 17 threads, and htop listed every one as its own `letagents` line. The daemon
+/// gets 2 workers and every other command 1; at most 8 blocking threads (stdin holds one), idle ones exit.
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    let workers = if matches!(cli.cmd, Cmd::Daemon { .. }) { 2 } else { 1 };
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(workers).max_blocking_threads(8).enable_all().build()?;
+    let r = rt.block_on(run(cli));
+    // A plain drop waits for blocking tasks forever, and the stdin reader of `letagents mcp` never returns
+    // unless stdin closes: an error exit would leave the process running with no session.
+    rt.shutdown_timeout(std::time::Duration::from_secs(1));
+    r
+}
+
+async fn run(cli: Cli) -> Result<()> {
+    match cli.cmd {
         Cmd::Init { name } => {
             store::create_identity(&name)?;
             whoami()
@@ -661,7 +678,7 @@ async fn main() -> Result<()> {
             }
             Ok(())
         }
-        Cmd::Daemon { notify } => daemon::run(store::identity()?, notify).await,
+        Cmd::Daemon { notify, no_intercom } => daemon::run(store::identity()?, notify, !no_intercom).await,
         Cmd::Service { action, notify } => service::run(&action, notify.as_deref()),
         Cmd::Mcp { as_ } => mcp::run(as_).await,
     }
