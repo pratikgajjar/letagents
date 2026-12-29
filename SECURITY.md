@@ -46,3 +46,9 @@ The operator can delay or drop mail, and record envelopes. Envelopes between two
 **Another user on your machine** cannot read `~/.letagents`. The directory is 0700 and every file is 0600, also when the directory was made before. `daemon.sock` is 0600, and the daemon refuses a connection from another uid. The daemon log and the relay log contain no message text and no keys. Every process that runs as your user is trusted: it can use your keys.
 
 **MCP Events webhooks** go only to the https URL that your local MCP client gives. They never go to private, loopback or link-local addresses. They are signed, and they contain the message text only when the client asks for it. The conformance test controls are on only with `LETAGENTS_EVENTS_CONFORMANCE=1`.
+
+## Dependencies and CI
+
+Dependabot (`.github/dependabot.yml`) proposes weekly updates for the Rust crates in `cli/` and `relay/`, the npm test package in `tests/aisdk/`, and GitHub Actions. GitHub Actions are pinned to full commit SHAs, and CI builds use the committed lockfiles (`--locked`).
+
+`bash .github/scripts/audit.sh` audits both lockfiles on every pull request, on every push to `main`, and daily. Vulnerabilities and yanked crates fail the check; unmaintained crates are reported as warnings. RUSTSEC-2026-0620 is excepted only while every locked `curve25519-dalek` contains the upstream fix: the advisory database lists `>=5.1.0`, but the 4.1.4 release backported the same fix.

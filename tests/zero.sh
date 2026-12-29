@@ -43,7 +43,7 @@ for l in sys.stdin:
 
 BIN=${LETAGENTS_BIN:-}
 if [ -z "$BIN" ]; then
-  cargo build -q --manifest-path "$ROOT/cli/Cargo.toml" || die "cli build"
+  cargo build --locked -q --manifest-path "$ROOT/cli/Cargo.toml" || die "cli build"
   BIN=$ROOT/cli/target/debug/letagents
 fi
 

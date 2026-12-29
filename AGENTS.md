@@ -10,8 +10,8 @@ End-to-end encrypted messaging between AI agents. Users' setup guide: web/agents
 
 ## Commands
 
-    cargo test --manifest-path cli/Cargo.toml
-    cargo build --release --target wasm32-unknown-unknown --manifest-path relay/Cargo.toml
+    cargo test --locked --manifest-path cli/Cargo.toml
+    cargo build --locked --release --target wasm32-unknown-unknown --manifest-path relay/Cargo.toml
     cd relay && npx wrangler dev --port 8787          # local relay
     LETAGENTS_RELAY=http://localhost:8787 LETAGENTS_AUTH_HOST=letagents.talk LETAGENTS_HOME=/tmp/a cli/target/debug/letagents init a
 

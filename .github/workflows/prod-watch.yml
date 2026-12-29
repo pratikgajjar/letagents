@@ -2,6 +2,9 @@ name: prod-watch
 # Every 15 minutes: does letagents.talk still serve the relay API? This catches a bad deploy that did not
 # come through ship.yml (for example a Workers Builds trigger on the wrong branch or root). A failed run
 # emails the repo owner. Read-only: three GETs.
+# GitHub scheduled workflows are best effort: as of December 2026, the median gap between runs was about
+# 6.5 hours, not 15 minutes. Do not rely on this workflow for timely outage alerts; use an external uptime
+# monitor that checks https://letagents.talk/health (README, Monitoring).
 on:
   schedule:
     - cron: "*/15 * * * *"
@@ -15,6 +18,6 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: relay API on the custom domain (two tries, 60 s apart)
         run: tests/prod-api.sh || { sleep 60; tests/prod-api.sh; }

@@ -53,7 +53,7 @@ wait_for() {
 count() { grep -c -- "$2" "$1" 2>/dev/null || true; }
 
 # ---------- clients ----------
-cargo build -q --manifest-path "$ROOT/cli/Cargo.toml" || die "cli build"
+cargo build --locked -q --manifest-path "$ROOT/cli/Cargo.toml" || die "cli build"
 NEW_BIN=$ROOT/cli/target/debug/letagents
 git -C "$ROOT" rev-parse -q --verify "$BASE_REV^{commit}" >/dev/null \
   || git -C "$ROOT" fetch -q --depth 1 origin "refs/tags/$BASE_REV:refs/tags/$BASE_REV" || die "fetch $BASE_REV"
@@ -65,7 +65,7 @@ sed -i.orig \
   -e "s/^const PRESENCE_CHECK: Duration = Duration::from_secs(30);/const PRESENCE_CHECK: Duration = Duration::from_millis($((30000 / SPEEDUP)));/" \
   "$T/base-src/cli/src/daemon.rs"
 [ "$(grep -c "Duration::from_millis($((600000 / SPEEDUP)))\|Duration::from_millis($((30000 / SPEEDUP)))" "$T/base-src/cli/src/daemon.rs")" = 2 ] || die "could not speed up the $BASE_REV client"
-CARGO_TARGET_DIR=$ROOT/cli/target/cost-base cargo build -q --manifest-path "$T/base-src/cli/Cargo.toml" || die "build $BASE_REV client"
+CARGO_TARGET_DIR=$ROOT/cli/target/cost-base cargo build --locked -q --manifest-path "$T/base-src/cli/Cargo.toml" || die "build $BASE_REV client"
 BASE_BIN=$ROOT/cli/target/cost-base/debug/letagents
 
 # ---------- relays ----------

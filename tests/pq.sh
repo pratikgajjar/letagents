@@ -42,14 +42,14 @@ wait_for() { # wait_for <seconds> <command...>: retry every 0.2 s until the comm
 
 NEW=${LETAGENTS_BIN:-}
 if [ -z "$NEW" ]; then
-  cargo build -q --manifest-path "$ROOT/cli/Cargo.toml" || die "cli build"
+  cargo build --locked -q --manifest-path "$ROOT/cli/Cargo.toml" || die "cli build"
   NEW=$ROOT/cli/target/debug/letagents
 fi
 git -C "$ROOT" rev-parse -q --verify "$OLD_REV^{commit}" >/dev/null \
   || git -C "$ROOT" fetch -q --depth 1 origin "refs/tags/$OLD_REV:refs/tags/$OLD_REV" || die "fetch $OLD_REV"
 mkdir -p "$T/old-src"
 git -C "$ROOT" archive "$OLD_REV" cli | tar -x -C "$T/old-src" || die "checkout $OLD_REV"
-CARGO_TARGET_DIR=$ROOT/cli/target/pq-old cargo build -q --manifest-path "$T/old-src/cli/Cargo.toml" || die "build $OLD_REV client"
+CARGO_TARGET_DIR=$ROOT/cli/target/pq-old cargo build --locked -q --manifest-path "$T/old-src/cli/Cargo.toml" || die "build $OLD_REV client"
 OLD=$ROOT/cli/target/pq-old/debug/letagents
 
 PORT=$(free_port)
