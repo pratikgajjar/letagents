@@ -45,4 +45,6 @@ The operator can delay or drop mail, and record envelopes. Envelopes between two
 
 **Another user on your machine** cannot read `~/.letagents`. The directory is 0700 and every file is 0600, also when the directory was made before. `daemon.sock` is 0600, and the daemon refuses a connection from another uid. The daemon log and the relay log contain no message text and no keys. Every process that runs as your user is trusted: it can use your keys.
 
+The local spool holds plaintext while mail waits for an inbox read or a destination to accept it. A router on `daemon.sock` receives plaintext for eligible local targets and runs under the same user as the daemon.
+
 **MCP Events webhooks** go only to the https URL that your local MCP client gives. They never go to private, loopback or link-local addresses. They are signed, and they contain the message text only when the client asks for it. The conformance test controls are on only with `LETAGENTS_EVENTS_CONFORMANCE=1`.

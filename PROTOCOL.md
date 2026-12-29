@@ -95,6 +95,8 @@ Rules have an outbound part too, local only (nothing on the wire changes, the re
 
 Routing on the receiver: a `send` or `ask` goes to `to_agent`. With no `to_agent`, it goes to the local agent that last wrote to the sender's agent (within 1 hour), else to the contact's configured session, else it is refused with a `receipt` whose detail starts `name an agent`. A `reply` goes to the local agent that sent the ask with id `reply_to`; the receiver keeps that link for 48 h. A reply with no known ask waits in the machine inbox. The daemon never delivers into a session the sender did not name or answer. A sender cannot name the daemon's own sessions (a contact name, `<contact>/<agent>`, `letagents-daemon`), or a name with `/`, `@` or control characters: that is refused with `not an agent on this machine`, so a contact cannot make the receiver forward text to someone else. Of a contact's `roster`, the receiver keeps at most 64 agents. A `receipt` detail is shown as one line of at most 200 characters.
 
+For local delivery through a router on `daemon.sock`, the daemon keeps the message in its spool until a destination accepts it or the target reads it. The router acknowledges a push after storing it and uses its `id` to recognize a retry. See the [agent guide](https://letagents.talk/agents.md#5-connect-your-harness) for the local exchange.
+
 ## What the relay keeps
 
 - Per mailbox: SHA-256 of the shared code, SHA-256 and expiry of at most 64 per-contact codes, the last login and table update times, and undelivered envelopes.

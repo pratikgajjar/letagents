@@ -11,6 +11,11 @@
 //!     inbox socket (Claude Code cross-session messaging); an idle session starts a turn.
 //!   - Codex: open threads of the shared Codex app-server are local agents `codex-<id>`; a message starts a
 //!     turn on that thread (`turn/start`).
+//!   - A router: one `watch` with `router: true` (a local mailbox such as Sova) takes every message no
+//!     watcher or Codex thread takes, with its target in `to`. It answers `{"ok": false}` for a target it
+//!     does not know, and the message waits in the spool.
+//!
+//! `--no-intercom` keeps the daemon off the pi-intercom broker: then a router is the one local path.
 //!
 //! Primitives over the relay (all sealed): send, ask, reply, list -> roster (who is online), unsolicited
 //! roster (presence), receipt (pushed / queued / refused), hello (contact request). Groups fan out locally.
@@ -31,7 +36,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{mpsc, oneshot, Notify};
 
@@ -40,6 +45,8 @@ use tokio::sync::{mpsc, oneshot, Notify};
 pub const SYSTEM_SESSION: &str = "letagents-daemon";
 /// Mail waiting for a live session is pushed again this often.
 const REDELIVER_EVERY: Duration = Duration::from_secs(15);
+/// Bound the wait for a watch slot and, separately, the write plus acknowledgement.
+const WATCH_TIMEOUT: Duration = Duration::from_secs(5);
 /// The machine inbox: callers with no agent name (plain CLI) and replies nobody asked for. Never pushed.
 pub const MACHINE_INBOX: &str = "inbox";
 /// A remote agent's plain send goes back to the local agent that wrote to it within this window.
@@ -140,11 +147,28 @@ pub struct Spooled {
 #[derive(Default, Serialize, Deserialize)]
 struct Spool {
     msgs: Vec<Spooled>,
+    /// Claimed by a local delivery attempt. On restart every unacknowledged message is available again.
+    #[serde(skip)]
+    in_flight: HashSet<String>,
     /// inbound ask id -> (contact, received at); answerable with the `reply` op
     answerable: BTreeMap<String, (String, i64)>,
     /// our ask id -> who asked; routes a reply that comes after a timeout or a daemon restart
     #[serde(default)]
     asks: BTreeMap<String, Asker>,
+}
+
+impl Spool {
+    fn enqueue(&mut self, m: Spooled) {
+        let cut = now_ms() - crate::crypto::MAX_AGE_MS;
+        self.msgs.retain(|x| x.ts >= cut || self.in_flight.contains(&x.id));
+        self.answerable.retain(|_, (_, t)| *t >= cut);
+        self.asks.retain(|_, a| a.ts >= cut);
+        self.msgs.push(m);
+    }
+
+    fn waiting(&self) -> impl Iterator<Item = &Spooled> {
+        self.msgs.iter().filter(|m| !self.in_flight.contains(&m.id))
+    }
 }
 
 /// The local agent that sent an ask. `proxy` is set when it asked through pi-intercom: then `agent` is
@@ -182,6 +206,14 @@ enum Waiter {
 struct Push {
     msg: Value,
     done: oneshot::Sender<bool>,
+}
+
+type WatchSender = Arc<tokio::sync::Mutex<mpsc::UnboundedSender<Push>>>;
+
+struct Watch {
+    tx: WatchSender,
+    /// Dropping the registry entry closes the connection at the next push boundary.
+    _close: oneshot::Sender<()>,
 }
 
 /// The label that names the sender: `[letagents · verified <machine>/<agent> · note: <note>]`. `verified`
@@ -334,7 +366,9 @@ struct Hub {
     /// local agents seen on the socket (MCP, CLI): name -> (harness, last seen)
     socket_agents: Mutex<HashMap<String, (String, i64)>>,
     /// MCP servers that push messages into their session (Claude Code): name -> channel
-    watchers: Mutex<HashMap<String, mpsc::UnboundedSender<Push>>>,
+    watchers: Mutex<HashMap<String, Watch>>,
+    /// The router watch (a local mailbox): takes what no watcher or Codex thread takes
+    router: Mutex<Option<Watch>>,
     /// open Codex threads: codex-<id> -> thread id
     codex_threads: Mutex<HashMap<String, String>>,
     /// contact proxies ("devbox") and remote-agent proxies ("devbox/planner")
@@ -388,21 +422,25 @@ fn parse_to(s: &str, me: &str, local: &[String]) -> Result<To> {
     bail!("unknown address {s}: use <machine>/<agent>, <machine> or @<group> (see letagents list)")
 }
 
+/// Hand one push to a watch connection; true once its client answered `{"ok": true}`.
+async fn offer(tx: &WatchSender, msg: Value) -> bool {
+    // Until this slot is acquired there is no push to cancel. Once sent, the socket task owns the
+    // deadline and reports the outcome, so a caller cannot time out while its push is still queued.
+    let Ok(tx) = tokio::time::timeout(WATCH_TIMEOUT, tx.lock()).await else { return false };
+    let (done, rx) = oneshot::channel();
+    tx.send(Push { msg, done }).is_ok() && rx.await.unwrap_or(false)
+}
+
 impl Hub {
     fn save_spool(&self, s: &Spool) {
-        let _ = store::write("spool.json", s);
+        if let Err(e) = store::write("spool.json", s) {
+            log(format!("save spool: {e}"));
+        }
     }
 
-    fn spool(&self, m: Spooled, answerable_from: Option<&str>) {
+    fn spool(&self, m: Spooled) {
         let mut s = self.spool.lock().unwrap();
-        if let Some(contact) = answerable_from {
-            s.answerable.insert(m.id.clone(), (contact.to_string(), m.ts));
-        }
-        let cut = now_ms() - crate::crypto::MAX_AGE_MS;
-        s.msgs.retain(|x| x.ts >= cut);
-        s.answerable.retain(|_, (_, t)| *t >= cut);
-        s.asks.retain(|_, a| a.ts >= cut);
-        s.msgs.push(m);
+        s.enqueue(m);
         self.save_spool(&s);
         drop(s);
         self.arrived.notify_waiters();
@@ -411,27 +449,83 @@ impl Hub {
     /// Hand a message to a local agent: push it into its session if its harness allows that, else spool
     /// it for its inbox. Asks stay answerable either way. Returns true when pushed.
     async fn hand_over(&self, m: Spooled, answerable_from: Option<&str>) -> bool {
-        if let Some(contact) = answerable_from {
+        {
             let mut s = self.spool.lock().unwrap();
-            s.answerable.insert(m.id.clone(), (contact.to_string(), m.ts));
+            s.enqueue(m.clone());
+            if let Some(contact) = answerable_from {
+                s.answerable.insert(m.id.clone(), (contact.to_string(), m.ts));
+            }
+            if m.target != MACHINE_INBOX {
+                s.in_flight.insert(m.id.clone());
+            }
             self.save_spool(&s);
         }
-        if self.push(&m).await {
-            return true;
+        if m.target == MACHINE_INBOX {
+            self.arrived.notify_waiters();
+            return false;
         }
-        self.spool(m, None);
-        false
+        self.push_claimed(&m).await
     }
 
-    /// Push into the target's session: through its watching MCP server (Claude Code), or as a new turn on
-    /// its open Codex thread. Never logs the text.
-    async fn push(&self, m: &Spooled) -> bool {
+    /// Claim a message from a spool scan. It may have been read or delivered since the scan.
+    async fn retry_spooled(&self, m: &Spooled) -> bool {
+        {
+            let mut s = self.spool.lock().unwrap();
+            if !s.waiting().any(|x| x.id == m.id && x.target == m.target) {
+                return false;
+            }
+            s.in_flight.insert(m.id.clone());
+        }
+        self.push_claimed(m).await
+    }
+
+    fn router_sender(&self) -> Option<WatchSender> {
+        self.router.lock().unwrap().as_ref().map(|w| w.tx.clone())
+    }
+
+    /// Run a claimed delivery and remove the durable copy only after a destination accepts it.
+    async fn push_claimed(&self, m: &Spooled) -> bool {
         let text = render(m, &self.me.name, note_of(&m.from).as_deref());
-        let tx = self.watchers.lock().unwrap().get(&m.target).cloned();
+        let msg = json!({ "id": m.id, "from": m.from, "kind": m.kind, "text": text, "to": m.target });
+        let mut pushed = self.push_to_session(m, &msg, &text).await;
+        let mut router = self.router_sender();
+        let mut try_pi = true;
+        loop {
+            if !pushed {
+                if let Some(tx) = &router {
+                    pushed = offer(tx, msg.clone()).await;
+                }
+                if !pushed && try_pi {
+                    pushed = self.push_to_pi(m, &text).await;
+                }
+            }
+            let mut s = self.spool.lock().unwrap();
+            if !pushed {
+                // A replacement's scan may have skipped this claim. Retry only on a newer connection.
+                // Hold the spool lock so a router installed after this check can scan the released mail.
+                if let Some(next) = self.router_sender().filter(|next| router.as_ref().is_none_or(|old| !Arc::ptr_eq(old, next))) {
+                    router = Some(next);
+                    try_pi = false;
+                    continue;
+                }
+            }
+            s.in_flight.remove(&m.id);
+            if pushed {
+                s.msgs.retain(|x| x.id != m.id || x.target != m.target);
+                self.save_spool(&s);
+            } else {
+                drop(s);
+                self.arrived.notify_waiters();
+            }
+            return pushed;
+        }
+    }
+
+    /// Push to a watching MCP server (Claude Code) or start a turn on an open Codex thread.
+    async fn push_to_session(&self, m: &Spooled, msg: &Value, text: &str) -> bool {
+        let tx = self.watchers.lock().unwrap().get(&m.target).map(|w| w.tx.clone());
         if let Some(tx) = tx {
-            let (done, rx) = oneshot::channel();
-            let msg = json!({ "id": m.id, "from": m.from, "kind": m.kind, "text": text });
-            if tx.send(Push { msg, done }).is_ok() && matches!(tokio::time::timeout(Duration::from_secs(5), rx).await, Ok(Ok(true))) {
+            if offer(&tx, msg.clone()).await {
                 return true;
             }
         }
@@ -442,22 +536,24 @@ impl Hub {
                 thread = self.codex_threads.lock().unwrap().get(&m.target).cloned();
             }
             if let Some(t) = thread {
-                match codex::start_turn(&t, &text).await {
+                match codex::start_turn(&t, text).await {
                     Ok(()) => return true,
                     Err(e) => log(format!("codex push -> {} failed: {e}", m.target)),
                 }
             }
         }
+        false
+    }
+
+    async fn push_to_pi(&self, m: &Spooled, text: &str) -> bool {
         // A pi session. An ask pushed this way is answered with `letagents reply`.
-        if m.target != MACHINE_INBOX {
-            let system = self.system.read().unwrap().clone();
-            if let Some(sys) = system {
-                let text = if m.kind == "ask" { format!("{text}\n\n(answer with: letagents reply {} \"<text>\")", m.id) } else { text };
-                match sys.send(&m.target, &text, None, false).await {
-                    Ok(s) if s.delivered => return true,
-                    Ok(s) => log(format!("push -> {}: broker refused: {}", m.target, s.reason.unwrap_or_default())),
-                    Err(e) => log(format!("push -> {}: {e}", m.target)),
-                }
+        let system = self.system.read().unwrap().clone();
+        if let Some(sys) = system {
+            let ask = (m.kind == "ask").then(|| format!("{text}\n\n(answer with: letagents reply {} \"<text>\")", m.id));
+            match sys.send(&m.target, ask.as_deref().unwrap_or(text), None, false).await {
+                Ok(s) if s.delivered => return true,
+                Ok(s) => log(format!("push -> {}: broker refused: {}", m.target, s.reason.unwrap_or_default())),
+                Err(e) => log(format!("push -> {}: {e}", m.target)),
             }
         }
         false
@@ -599,7 +695,7 @@ impl Hub {
     }
 }
 
-pub async fn run(me: Identity, notify: Option<String>) -> Result<()> {
+pub async fn run(me: Identity, notify: Option<String>, intercom: bool) -> Result<()> {
     let sock = socket_path();
     if UnixStream::connect(&sock).await.is_ok() {
         bail!("a letagents daemon is already running ({})", sock.display());
@@ -627,6 +723,7 @@ pub async fn run(me: Identity, notify: Option<String>) -> Result<()> {
         local_ask_by_intercom: Mutex::default(),
         socket_agents: Mutex::default(),
         watchers: Mutex::default(),
+        router: Mutex::default(),
         codex_threads: Mutex::default(),
         proxies: RwLock::default(),
         system: RwLock::default(),
@@ -639,7 +736,11 @@ pub async fn run(me: Identity, notify: Option<String>) -> Result<()> {
     });
     log(format!("socket {} ready; contact requests -> {}", sock.display(), hub.notify.as_deref().unwrap_or(MACHINE_INBOX)));
 
-    tokio::spawn(intercom_manager(hub.clone()));
+    if intercom {
+        tokio::spawn(intercom_manager(hub.clone()));
+    } else {
+        log("pi-intercom off (--no-intercom): local agents use daemon.sock");
+    }
     tokio::spawn(relay_inbox(hub.clone()));
     tokio::spawn(roster_loop(hub.clone()));
     tokio::spawn(presence_loop(hub.clone()));
@@ -824,7 +925,7 @@ async fn redeliver_loop(hub: Arc<Hub>) {
     loop {
         tokio::time::sleep(REDELIVER_EVERY).await;
         let cut = now_ms() - crate::crypto::MAX_AGE_MS;
-        let waiting: Vec<Spooled> = hub.spool.lock().unwrap().msgs.iter().filter(|m| m.target != MACHINE_INBOX && m.ts >= cut).cloned().collect();
+        let waiting: Vec<Spooled> = hub.spool.lock().unwrap().waiting().filter(|m| m.target != MACHINE_INBOX && m.ts >= cut).cloned().collect();
         if waiting.is_empty() {
             continue;
         }
@@ -841,23 +942,8 @@ async fn redeliver_loop(hub: Arc<Hub>) {
             }
         }
         for m in waiting.into_iter().filter(|m| live.contains(&m.target)) {
-            // Take it out of the spool first: an inbox read or a new watcher must not get it a second time.
-            let at = {
-                let mut s = hub.spool.lock().unwrap();
-                let Some(i) = s.msgs.iter().position(|x| x.id == m.id && x.target == m.target) else { continue };
-                s.msgs.remove(i);
-                hub.save_spool(&s);
-                i
-            };
-            if hub.push(&m).await {
+            if hub.retry_spooled(&m).await {
                 log(format!("redelivered {} {} -> {}", m.kind, m.id, m.target));
-            } else {
-                let mut s = hub.spool.lock().unwrap();
-                let i = at.min(s.msgs.len());
-                s.msgs.insert(i, m);
-                hub.save_spool(&s);
-                drop(s);
-                hub.arrived.notify_waiters();
             }
         }
     }
@@ -1235,7 +1321,7 @@ async fn resolve_waiter(hub: &Hub, waiter: Option<Waiter>, reply: Spooled) {
             log(format!("in reply from {from} -> {} for {asker}", if pushed { "pushed" } else { "queued" }));
         }
         None => {
-            hub.spool(Spooled { target: MACHINE_INBOX.into(), ..reply }, None);
+            hub.spool(Spooled { target: MACHINE_INBOX.into(), ..reply });
             log(format!("in reply from {from}: no open ask; queued in the machine inbox"));
         }
     }
@@ -1362,7 +1448,7 @@ async fn notify(hub: &Hub, id: &str, note: String) {
     let inner_id = id.to_string();
     let inner_ts = now_ms();
     // The machine inbox always keeps it; the --notify agent (if any) is also told.
-    hub.spool(Spooled { id: inner_id.clone(), from: SYSTEM_SESSION.into(), kind: "notice".into(), target: MACHINE_INBOX.into(), text: note.clone(), ts: inner_ts, reply_to: None }, None);
+    hub.spool(Spooled { id: inner_id.clone(), from: SYSTEM_SESSION.into(), kind: "notice".into(), target: MACHINE_INBOX.into(), text: note.clone(), ts: inner_ts, reply_to: None });
     let Some(notify) = hub.notify.clone() else { return };
     let system = hub.system.read().unwrap().clone();
     let delivered = match system {
@@ -1404,6 +1490,9 @@ struct Req {
     /// peek: message ids the caller already knows
     #[serde(default)]
     seen: Vec<String>,
+    /// watch: take every message no other watcher takes (a local mailbox)
+    #[serde(default)]
+    router: bool,
 }
 
 async fn serve_socket(hub: Arc<Hub>, conn: UnixStream) {
@@ -1412,7 +1501,7 @@ async fn serve_socket(hub: Arc<Hub>, conn: UnixStream) {
         let resp = match serde_json::from_value::<Req>(v) {
             Ok(req) if req.op == "watch" => {
                 let Some(me) = req.as_.clone() else { break };
-                return watch(hub, me, req.harness, rd, wr).await;
+                return watch(hub, me, req.harness, req.router, rd, wr).await;
             }
             Ok(req) => {
                 let id = req.id.clone();
@@ -1428,52 +1517,71 @@ async fn serve_socket(hub: Arc<Hub>, conn: UnixStream) {
     }
 }
 
-/// A `watch` connection: the MCP server of a session that can take pushed messages (Claude Code). We send
-/// `{"push": {id, from, kind, text}}`; it answers `{"ok": bool}` once it has posted the text into its session.
-async fn watch(hub: Arc<Hub>, me: String, harness: Option<String>, mut rd: tokio::net::unix::OwnedReadHalf, mut wr: tokio::net::unix::OwnedWriteHalf) {
-    let (tx, mut rx) = mpsc::unbounded_channel::<Push>();
-    hub.watchers.lock().unwrap().insert(me.clone(), tx.clone());
-    hub.touch_socket_agent(&me, harness.as_deref());
-    if wr.write_all(&frame(&json!({ "ok": true }))).await.is_ok() {
-        log(format!("{me} watching: messages are pushed into its session"));
-        // Mail that waited for this agent: push it now (in the background; the acks come through this loop).
-        let waiting: Vec<Spooled> = {
-            let mut s = hub.spool.lock().unwrap();
-            let (mine, rest): (Vec<_>, Vec<_>) = s.msgs.drain(..).partition(|m| m.target == me);
-            s.msgs = rest;
-            if !mine.is_empty() {
-                hub.save_spool(&s);
-            }
-            mine
-        };
+/// A named watch posts to its own session. A router takes mail for any session, with the target in `to`.
+/// Only named watches appear in the roster. A new connection takes over the corresponding watch.
+async fn watch(hub: Arc<Hub>, me: String, harness: Option<String>, router: bool, mut rd: tokio::net::unix::OwnedReadHalf, mut wr: tokio::net::unix::OwnedWriteHalf) {
+    let (out, mut rx) = mpsc::unbounded_channel::<Push>();
+    let tx = Arc::new(tokio::sync::Mutex::new(out));
+    let (close, mut replaced) = oneshot::channel();
+    let watch = Watch { tx: tx.clone(), _close: close };
+    let role = if router {
+        *hub.router.lock().unwrap() = Some(watch);
+        "routing"
+    } else {
+        hub.watchers.lock().unwrap().insert(me.clone(), watch);
+        hub.touch_socket_agent(&me, harness.as_deref());
+        "watching"
+    };
+    let ready = tokio::time::timeout(WATCH_TIMEOUT, wr.write_all(&frame(&json!({ "ok": true })))).await;
+    if matches!(ready, Ok(Ok(()))) {
+        log(format!("{me} {role}"));
+        let waiting: Vec<Spooled> = hub.spool.lock().unwrap().waiting().filter(|m| m.target != MACHINE_INBOX && (router || m.target == me)).cloned().collect();
         if !waiting.is_empty() {
             let hub = hub.clone();
+            let tx = tx.clone();
+            let me = me.clone();
             tokio::spawn(async move {
                 for m in waiting {
-                    if !hub.push(&m).await {
-                        hub.spool(m, None);
-                    }
+                    let current = if router { hub.router_sender() } else { hub.watchers.lock().unwrap().get(&me).map(|w| w.tx.clone()) };
+                    if !current.is_some_and(|cur| Arc::ptr_eq(&cur, &tx)) { break; }
+                    hub.retry_spooled(&m).await;
                 }
             });
         }
-        while let Some(p) = rx.recv().await {
-            let posted = async {
+        loop {
+            // Let an already written push finish within its deadline. Replacement closes the idle
+            // connection before it can write another push.
+            let next = tokio::select! {
+                biased;
+                _ = &mut replaced => None,
+                _ = rd.read_u8() => None,
+                p = rx.recv() => p,
+            };
+            let Some(p) = next else { break };
+            if p.done.is_closed() { continue; }
+            let posted = tokio::time::timeout(WATCH_TIMEOUT, async {
                 wr.write_all(&frame(&json!({ "push": p.msg }))).await.ok()?;
-                let v = tokio::time::timeout(Duration::from_secs(5), read_frame(&mut rd)).await.ok()?.ok()?;
+                let v = read_frame(&mut rd).await.ok()?;
                 Some(v["ok"] == json!(true))
-            }
-            .await;
+            }).await.ok().flatten();
             let _ = p.done.send(posted == Some(true));
             if posted.is_none() {
                 break;
             }
         }
     }
-    let mut w = hub.watchers.lock().unwrap();
-    if w.get(&me).is_some_and(|t| t.same_channel(&tx)) {
-        w.remove(&me);
-        log(format!("{me} stopped watching"));
+    if router {
+        let mut r = hub.router.lock().unwrap();
+        if r.as_ref().is_some_and(|w| Arc::ptr_eq(&w.tx, &tx)) {
+            *r = None;
+        }
+    } else {
+        let mut w = hub.watchers.lock().unwrap();
+        if w.get(&me).is_some_and(|w| Arc::ptr_eq(&w.tx, &tx)) {
+            w.remove(&me);
+        }
     }
+    log(format!("{me} stopped {role}"));
 }
 
 /// Every agent this machine can reach, as `contact/agent`, refreshed from contacts within `wait`.
@@ -1554,7 +1662,7 @@ async fn handle(hub: &Hub, r: Req) -> Result<Value> {
             Ok(json!({
                 "ok": true, "name": hub.me.name, "address": store::identity().map(|i| i.peer().address(true)).unwrap_or_default(),
                 "safety": hub.me.peer().safety_number(), "notify": hub.notify,
-                "intercom": hub.system.read().unwrap().is_some(), "waiting": s.msgs.len(),
+                "intercom": hub.system.read().unwrap().is_some(), "router": hub.router.lock().unwrap().is_some(), "waiting": s.waiting().count(),
             }))
         }
         "reload" => {
@@ -1708,7 +1816,7 @@ async fn handle(hub: &Hub, r: Req) -> Result<Value> {
                 let notified = hub.arrived.notified();
                 let (new, waiting): (Vec<Spooled>, Vec<String>) = {
                     let s = hub.spool.lock().unwrap();
-                    let mine: Vec<&Spooled> = s.msgs.iter().filter(|m| m.target == me_as).collect();
+                    let mine: Vec<&Spooled> = s.waiting().filter(|m| m.target == me_as).collect();
                     (mine.iter().filter(|m| !seen.contains(m.id.as_str())).map(|m| (*m).clone()).collect(), mine.iter().map(|m| m.id.clone()).collect())
                 };
                 if !new.is_empty() || tokio::time::Instant::now() >= deadline {
@@ -1723,8 +1831,9 @@ async fn handle(hub: &Hub, r: Req) -> Result<Value> {
                 let notified = hub.arrived.notified();
                 let mine: Vec<Spooled> = {
                     let mut s = hub.spool.lock().unwrap();
-                    let (mine, rest): (Vec<_>, Vec<_>) = s.msgs.drain(..).partition(|m| m.target == me_as);
-                    s.msgs = rest;
+                    let Spool { msgs, in_flight, .. } = &mut *s;
+                    let (mine, rest): (Vec<_>, Vec<_>) = msgs.drain(..).partition(|m| m.target == me_as && !in_flight.contains(&m.id));
+                    *msgs = rest;
                     if !mine.is_empty() {
                         hub.save_spool(&s);
                     }
