@@ -277,12 +277,12 @@
 <rect x="1" y="147" width="326" height="103" rx="6" class="diagram-card diagram-accent"/>
 <text x="13" y="170" class="diagram-text diagram-title" text-anchor="start">Relay mailbox</text>
 <text x="13" y="192" class="diagram-text " text-anchor="start">Checks drop and header</text>
-<text x="13" y="211" class="diagram-text " text-anchor="start">Queues sealed envelopes</text>
-<text x="13" y="230" class="diagram-text " text-anchor="start">Assigns sequence numbers</text>
+<text x="13" y="211" class="diagram-text " text-anchor="start">Queues sealed mail</text>
+<text x="13" y="230" class="diagram-text " text-anchor="start">Sets sequence numbers</text>
 <rect x="1" y="293" width="326" height="103" rx="6" class="diagram-card"/>
 <text x="13" y="316" class="diagram-text diagram-title" text-anchor="start">Machine B</text>
 <text x="13" y="338" class="diagram-text " text-anchor="start">Daemon opens the mail</text>
-<text x="13" y="357" class="diagram-text " text-anchor="start">Checks contacts and rules</text>
+<text x="13" y="357" class="diagram-text " text-anchor="start">Checks contacts, rules</text>
 <text x="13" y="376" class="diagram-text " text-anchor="start">Routes to agent or inbox</text>
 <path d="M164 105V145" class="diagram-link" marker-end="url(#overview-narrow-arrow)"/>
 <text x="176" y="131" class="diagram-text " text-anchor="start">HTTPS send</text>
@@ -299,12 +299,12 @@
 <rect x="252" y="2" width="196" height="103" rx="6" class="diagram-card diagram-accent"/>
 <text x="264" y="25" class="diagram-text diagram-title" text-anchor="start">Relay mailbox</text>
 <text x="264" y="47" class="diagram-text " text-anchor="start">Checks drop and header</text>
-<text x="264" y="66" class="diagram-text " text-anchor="start">Queues sealed envelopes</text>
-<text x="264" y="85" class="diagram-text " text-anchor="start">Assigns sequence numbers</text>
+<text x="264" y="66" class="diagram-text " text-anchor="start">Queues sealed mail</text>
+<text x="264" y="85" class="diagram-text " text-anchor="start">Sets sequence numbers</text>
 <rect x="503" y="2" width="196" height="103" rx="6" class="diagram-card"/>
 <text x="515" y="25" class="diagram-text diagram-title" text-anchor="start">Machine B</text>
 <text x="515" y="47" class="diagram-text " text-anchor="start">Daemon opens the mail</text>
-<text x="515" y="66" class="diagram-text " text-anchor="start">Checks contacts and rules</text>
+<text x="515" y="66" class="diagram-text " text-anchor="start">Checks contacts, rules</text>
 <text x="515" y="85" class="diagram-text " text-anchor="start">Routes to agent or inbox</text>
 <path d="M198 66H250" class="diagram-link" marker-end="url(#overview-wide-arrow)"/>
 <text x="224" y="52" class="diagram-text " text-anchor="middle">HTTPS</text>
@@ -319,59 +319,61 @@
 <h3 id="pairing">Pairing<a class="anchor" href="#pairing" aria-label="Link to this section">#</a></h3>
 <figure class="protocol-diagram" role="img" aria-labelledby="protocol-pairing-caption">
 <div class="diagram-panels">
-<svg class="diagram-svg diagram-narrow" viewBox="0 0 328 600" width="100%" aria-hidden="true" focusable="false">
+<svg class="diagram-svg diagram-narrow" viewBox="0 0 328 619" width="100%" aria-hidden="true" focusable="false">
 <defs><marker id="pairing-narrow-arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto"><path class="diagram-tip" d="M1 1l6 3-6 3"/></marker></defs>
 <rect x="1" y="1" width="326" height="98" rx="6" class="diagram-card"/>
-<text x="13" y="24" class="diagram-text diagram-title" text-anchor="start">Inviter creates la2. invite</text>
+<text x="13" y="24" class="diagram-text diagram-title" text-anchor="start">Inviter creates invite</text>
 <text x="13" y="46" class="diagram-text " text-anchor="start">One use · seven days</text>
-<text x="13" y="65" class="diagram-text " text-anchor="start">Register expiring drop hash</text>
+<text x="13" y="65" class="diagram-text " text-anchor="start">Set expiring drop hash</text>
 <text x="13" y="84" class="diagram-text " text-anchor="start">Fallback to shared drop</text>
 <rect x="1" y="123" width="326" height="79" rx="6" class="diagram-card"/>
 <text x="13" y="146" class="diagram-text diagram-title" text-anchor="start">Out-of-band handoff</text>
-<text x="13" y="168" class="diagram-text " text-anchor="start">Share the full invite</text>
+<text x="13" y="168" class="diagram-text " text-anchor="start">Share the full la2. invite</text>
 <text x="13" y="187" class="diagram-text " text-anchor="start">Compare safety numbers</text>
-<rect x="1" y="226" width="326" height="79" rx="6" class="diagram-card"/>
+<rect x="1" y="226" width="326" height="98" rx="6" class="diagram-card"/>
 <text x="13" y="249" class="diagram-text diagram-title" text-anchor="start">Joiner seals a hello</text>
-<text x="13" y="271" class="diagram-text " text-anchor="start">Adds inviter locally and sends</text>
-<text x="13" y="290" class="diagram-text " text-anchor="start">invite code + own full address</text>
-<rect x="1" y="329" width="326" height="61" rx="6" class="diagram-card"/>
-<text x="13" y="352" class="diagram-text diagram-title" text-anchor="start">Inviter opens and verifies hello</text>
-<text x="13" y="374" class="diagram-text " text-anchor="start">Eligible unknown sender</text>
+<text x="13" y="271" class="diagram-text " text-anchor="start">Adds inviter locally</text>
+<text x="13" y="290" class="diagram-text " text-anchor="start">Sends invite code and</text>
+<text x="13" y="309" class="diagram-text " text-anchor="start">own full address</text>
+<rect x="1" y="348" width="326" height="61" rx="6" class="diagram-card"/>
+<text x="13" y="371" class="diagram-text diagram-title" text-anchor="start">Inviter opens and verifies hello</text>
+<text x="13" y="393" class="diagram-text " text-anchor="start">Eligible unknown sender</text>
 <path d="M164 100V121" class="diagram-link" marker-end="url(#pairing-narrow-arrow)"/>
 <path d="M164 203V224" class="diagram-link" marker-end="url(#pairing-narrow-arrow)"/>
-<path d="M164 306V327" class="diagram-link" marker-end="url(#pairing-narrow-arrow)"/>
-<path d="M164 391V413 M80 413H248" class="diagram-link"/>
-<path d="M80 413V419 M80 435V442" class="diagram-link" marker-end="url(#pairing-narrow-arrow)"/>
-<path d="M248 413V419 M248 435V442" class="diagram-link" marker-end="url(#pairing-narrow-arrow)"/>
-<text x="80" y="432" class="diagram-text " text-anchor="middle">Valid invite</text>
-<text x="248" y="432" class="diagram-text " text-anchor="middle">No valid invite</text>
-<rect x="1" y="444" width="158" height="154" rx="6" class="diagram-card diagram-accent"/>
-<text x="13" y="467" class="diagram-text diagram-title" text-anchor="start">Accept as contact</text>
-<text x="13" y="489" class="diagram-text " text-anchor="start">Consume invite</text>
-<text x="13" y="508" class="diagram-text " text-anchor="start">Promote dedicated</text>
-<text x="13" y="527" class="diagram-text " text-anchor="start">drop to no expiry</text>
-<text x="13" y="546" class="diagram-text " text-anchor="start">Apply binding from</text>
-<text x="13" y="565" class="diagram-text " text-anchor="start">invite_binds.json</text>
-<rect x="169" y="444" width="158" height="154" rx="6" class="diagram-card"/>
-<text x="181" y="467" class="diagram-text diagram-title" text-anchor="start">Contact request</text>
-<text x="181" y="489" class="diagram-text " text-anchor="start">Save locally for</text>
-<text x="181" y="508" class="diagram-text " text-anchor="start">human approval</text>
+<path d="M164 325V346" class="diagram-link" marker-end="url(#pairing-narrow-arrow)"/>
+<path d="M164 410V432 M80 432H248" class="diagram-link"/>
+<path d="M80 432V438 M80 454V461" class="diagram-link" marker-end="url(#pairing-narrow-arrow)"/>
+<path d="M248 432V438 M248 454V461" class="diagram-link" marker-end="url(#pairing-narrow-arrow)"/>
+<text x="80" y="451" class="diagram-text " text-anchor="middle">Valid invite</text>
+<text x="248" y="451" class="diagram-text " text-anchor="middle">No valid invite</text>
+<rect x="1" y="463" width="158" height="154" rx="6" class="diagram-card diagram-accent"/>
+<text x="13" y="486" class="diagram-text diagram-title" text-anchor="start">Accept contact</text>
+<text x="13" y="508" class="diagram-text " text-anchor="start">Consume invite</text>
+<text x="13" y="527" class="diagram-text " text-anchor="start">Promote dedicated</text>
+<text x="13" y="546" class="diagram-text " text-anchor="start">drop to no expiry</text>
+<text x="13" y="565" class="diagram-text " text-anchor="start">Apply binding from</text>
+<text x="13" y="584" class="diagram-text " text-anchor="start">invite_binds.json</text>
+<rect x="169" y="463" width="158" height="154" rx="6" class="diagram-card"/>
+<text x="181" y="486" class="diagram-text diagram-title" text-anchor="start">Contact request</text>
+<text x="181" y="508" class="diagram-text " text-anchor="start">Save locally for</text>
+<text x="181" y="527" class="diagram-text " text-anchor="start">human approval</text>
 </svg>
 <svg class="diagram-svg diagram-wide" viewBox="0 0 700 378" width="100%" aria-hidden="true" focusable="false">
 <defs><marker id="pairing-wide-arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto"><path class="diagram-tip" d="M1 1l6 3-6 3"/></marker></defs>
 <rect x="1" y="1" width="212" height="102" rx="6" class="diagram-card"/>
-<text x="13" y="24" class="diagram-text diagram-title" text-anchor="start">Inviter creates la2. invite</text>
+<text x="13" y="24" class="diagram-text diagram-title" text-anchor="start">Inviter creates invite</text>
 <text x="13" y="46" class="diagram-text " text-anchor="start">One use · seven days</text>
-<text x="13" y="65" class="diagram-text " text-anchor="start">Register expiring drop hash</text>
+<text x="13" y="65" class="diagram-text " text-anchor="start">Set expiring drop hash</text>
 <text x="13" y="84" class="diagram-text " text-anchor="start">Fallback to shared drop</text>
 <rect x="244" y="1" width="212" height="102" rx="6" class="diagram-card"/>
 <text x="256" y="24" class="diagram-text diagram-title" text-anchor="start">Out-of-band handoff</text>
-<text x="256" y="46" class="diagram-text " text-anchor="start">Share the full invite</text>
+<text x="256" y="46" class="diagram-text " text-anchor="start">Share the full la2. invite</text>
 <text x="256" y="65" class="diagram-text " text-anchor="start">Compare safety numbers</text>
 <rect x="487" y="1" width="212" height="102" rx="6" class="diagram-card"/>
 <text x="499" y="24" class="diagram-text diagram-title" text-anchor="start">Joiner seals a hello</text>
-<text x="499" y="46" class="diagram-text " text-anchor="start">Adds inviter locally and sends</text>
-<text x="499" y="65" class="diagram-text " text-anchor="start">invite code + own full address</text>
+<text x="499" y="46" class="diagram-text " text-anchor="start">Adds inviter locally</text>
+<text x="499" y="65" class="diagram-text " text-anchor="start">Sends invite code and</text>
+<text x="499" y="84" class="diagram-text " text-anchor="start">own full address</text>
 <path d="M214 50H242" class="diagram-link" marker-end="url(#pairing-wide-arrow)"/>
 <path d="M457 50H485" class="diagram-link" marker-end="url(#pairing-wide-arrow)"/>
 <path d="M593 104V121H350V145" class="diagram-link" marker-end="url(#pairing-wide-arrow)"/>
@@ -384,7 +386,7 @@
 <text x="193" y="250" class="diagram-text " text-anchor="middle">Valid invite</text>
 <text x="507" y="250" class="diagram-text " text-anchor="middle">No valid invite</text>
 <rect x="49" y="262" width="288" height="113" rx="6" class="diagram-card diagram-accent"/>
-<text x="61" y="285" class="diagram-text diagram-title" text-anchor="start">Accept as contact</text>
+<text x="61" y="285" class="diagram-text diagram-title" text-anchor="start">Accept contact</text>
 <text x="61" y="307" class="diagram-text " text-anchor="start">Consume the invite</text>
 <text x="61" y="326" class="diagram-text " text-anchor="start">Promote dedicated drop to no expiry</text>
 <text x="61" y="345" class="diagram-text " text-anchor="start">Apply binding from invite_binds.json</text>
@@ -410,8 +412,8 @@
 <path d="M164 140V161" class="diagram-link" marker-end="url(#delivery-inbox-arrow)"/>
 <rect x="1" y="163" width="326" height="82" rx="6" class="diagram-card"/>
 <text x="13" y="186" class="diagram-text diagram-title" text-anchor="start">Relay checks ownership</text>
-<text x="13" y="208" class="diagram-text " text-anchor="start">Derive v2_ mailbox ID from the proof</text>
-<text x="13" y="227" class="diagram-text " text-anchor="start">Verify matching ID, signature and timestamp</text>
+<text x="13" y="208" class="diagram-text " text-anchor="start">Match proof-derived ID to requested ID</text>
+<text x="13" y="227" class="diagram-text " text-anchor="start">Verify signature and timestamp</text>
 <path d="M164 246V267" class="diagram-link" marker-end="url(#delivery-inbox-arrow)"/>
 <rect x="1" y="269" width="326" height="109" rx="6" class="diagram-card diagram-accent"/>
 <text x="13" y="292" class="diagram-text diagram-title" text-anchor="start">Inbox returns sequence + envelope</text>
@@ -424,21 +426,23 @@
 <text x="1" y="17" class="diagram-text diagram-heading" text-anchor="start">Handle locally and acknowledge</text>
 <rect x="1" y="36" width="158" height="209" rx="6" class="diagram-card"/>
 <text x="13" y="59" class="diagram-text diagram-title" text-anchor="start">Native daemon</text>
-<text x="13" y="81" class="diagram-text " text-anchor="start">Save deliverable mail</text>
-<text x="13" y="100" class="diagram-text " text-anchor="start">and its replay ID</text>
-<text x="13" y="119" class="diagram-text " text-anchor="start">in one spool update.</text>
+<text x="13" y="81" class="diagram-text " text-anchor="start">Save deliverable</text>
+<text x="13" y="100" class="diagram-text " text-anchor="start">mail and replay ID</text>
+<text x="13" y="119" class="diagram-text " text-anchor="start">in one spool write.</text>
 <text x="13" y="138" class="diagram-text " text-anchor="start">Confirm directory</text>
 <text x="13" y="157" class="diagram-text " text-anchor="start">sync before ack.</text>
-<text x="13" y="195" class="diagram-text " text-anchor="start">Can ack unreadable</text>
-<text x="13" y="214" class="diagram-text " text-anchor="start">envelopes.</text>
+<text x="13" y="195" class="diagram-text " text-anchor="start">May ack mail it</text>
+<text x="13" y="214" class="diagram-text " text-anchor="start">cannot open.</text>
 <rect x="169" y="36" width="158" height="209" rx="6" class="diagram-card"/>
 <text x="181" y="59" class="diagram-text diagram-title" text-anchor="start">la.mjs</text>
 <text x="181" y="81" class="diagram-text " text-anchor="start">Open and handle.</text>
 <text x="181" y="100" class="diagram-text " text-anchor="start">Save fresh IDs in</text>
-<text x="181" y="119" class="diagram-text " text-anchor="start">seen.json and any</text>
-<text x="181" y="138" class="diagram-text " text-anchor="start">contact/request state.</text>
-<text x="181" y="176" class="diagram-text " text-anchor="start">Leave unopened or</text>
-<text x="181" y="195" class="diagram-text " text-anchor="start">deferred mail queued.</text>
+<text x="181" y="119" class="diagram-text " text-anchor="start">seen.json and save</text>
+<text x="181" y="138" class="diagram-text " text-anchor="start">contact or request</text>
+<text x="181" y="157" class="diagram-text " text-anchor="start">state.</text>
+<text x="181" y="195" class="diagram-text " text-anchor="start">Leave unopened</text>
+<text x="181" y="214" class="diagram-text " text-anchor="start">or deferred mail</text>
+<text x="181" y="233" class="diagram-text " text-anchor="start">queued.</text>
 <path d="M80 246V261H248V246 M164 261V278" class="diagram-link" marker-end="url(#delivery-ack-arrow)"/>
 <rect x="1" y="280" width="326" height="82" rx="6" class="diagram-card"/>
 <text x="13" y="303" class="diagram-text diagram-title" text-anchor="start">Ack by sequence number</text>
@@ -458,21 +462,22 @@
 <svg class="diagram-svg " viewBox="0 0 328 310" width="100%" aria-hidden="true" focusable="false">
 <defs><marker id="identity-mailbox-arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto"><path class="diagram-tip" d="M1 1l6 3-6 3"/></marker></defs>
 <text x="1" y="17" class="diagram-text diagram-heading" text-anchor="start">Device keys and mailbox commitment</text>
-<rect x="1" y="36" width="104" height="61" rx="6" class="diagram-card"/>
+<rect x="1" y="36" width="100" height="61" rx="6" class="diagram-card"/>
 <text x="13" y="59" class="diagram-text diagram-title" text-anchor="start">sig</text>
 <text x="13" y="81" class="diagram-text " text-anchor="start">Ed25519</text>
-<rect x="112" y="36" width="104" height="61" rx="6" class="diagram-card"/>
-<text x="124" y="59" class="diagram-text diagram-title" text-anchor="start">box</text>
-<text x="124" y="81" class="diagram-text " text-anchor="start">X25519</text>
-<rect x="223" y="36" width="104" height="61" rx="6" class="diagram-card"/>
-<text x="235" y="59" class="diagram-text diagram-title" text-anchor="start">kem</text>
-<text x="235" y="81" class="diagram-text " text-anchor="start">ML-KEM-768</text>
-<path d="M53 98V233" class="diagram-link" marker-end="url(#identity-mailbox-arrow)"/>
-<path d="M164 98V117H275V98 M220 117V139" class="diagram-link" marker-end="url(#identity-mailbox-arrow)"/>
-<rect x="109" y="141" width="218" height="63" rx="6" class="diagram-card"/>
-<text x="121" y="164" class="diagram-text diagram-title" text-anchor="start">aux_hash</text>
-<text x="121" y="186" class="diagram-text " text-anchor="start">SHA-256 of box pub + kem pub</text>
-<path d="M220 205V233" class="diagram-link" marker-end="url(#identity-mailbox-arrow)"/>
+<rect x="108" y="36" width="100" height="61" rx="6" class="diagram-card"/>
+<text x="120" y="59" class="diagram-text diagram-title" text-anchor="start">box</text>
+<text x="120" y="81" class="diagram-text " text-anchor="start">X25519</text>
+<rect x="215" y="36" width="112" height="61" rx="6" class="diagram-card"/>
+<text x="227" y="59" class="diagram-text diagram-title" text-anchor="start">kem</text>
+<text x="227" y="81" class="diagram-text " text-anchor="start">ML-KEM-768</text>
+<path d="M51 98V233" class="diagram-link" marker-end="url(#identity-mailbox-arrow)"/>
+<path d="M158 98V117H271V98 M220 117V129" class="diagram-link" marker-end="url(#identity-mailbox-arrow)"/>
+<rect x="109" y="131" width="218" height="82" rx="6" class="diagram-card"/>
+<text x="121" y="154" class="diagram-text diagram-title" text-anchor="start">aux_hash</text>
+<text x="121" y="176" class="diagram-text " text-anchor="start">SHA-256 of box and kem</text>
+<text x="121" y="195" class="diagram-text " text-anchor="start">public keys</text>
+<path d="M220 214V233" class="diagram-link" marker-end="url(#identity-mailbox-arrow)"/>
 <rect x="1" y="235" width="326" height="73" rx="6" class="diagram-card diagram-accent"/>
 <text x="13" y="258" class="diagram-text diagram-title" text-anchor="start">v2_ mailbox ID</text>
 <text x="13" y="280" class="diagram-text " text-anchor="start">SHA-256 of sig pub + aux_hash, encoded</text>
@@ -488,9 +493,10 @@
 <text x="13" y="119" class="diagram-text " text-anchor="start">Eight groups of four characters</text>
 <rect x="1" y="166" width="326" height="142" rx="6" class="diagram-card"/>
 <text x="13" y="189" class="diagram-text diagram-title" text-anchor="start">Drop codes</text>
-<text x="13" y="211" class="diagram-text " text-anchor="start">16-byte shared or dedicated send capability</text>
-<text x="13" y="230" class="diagram-text " text-anchor="start">Sent as x-la-drop on submission</text>
-<text x="13" y="249" class="diagram-text " text-anchor="start">Relay stores hashes and dedicated expiries</text>
+<text x="13" y="211" class="diagram-text " text-anchor="start">16-byte send capability</text>
+<text x="13" y="230" class="diagram-text " text-anchor="start">Shared or dedicated</text>
+<text x="13" y="249" class="diagram-text " text-anchor="start">Sent as x-la-drop on submission</text>
+<text x="13" y="268" class="diagram-text " text-anchor="start">Relay stores hashes and dedicated expiries</text>
 </svg>
 </div>
 <figcaption id="protocol-identity-caption"><strong>One identity per device.</strong> The mailbox ID uses a two-level, domain-separated hash. The safety number uses its own domain and covers all three public keys. Both survive drop-code rotation.</figcaption>
@@ -526,13 +532,13 @@ mailbox_id = "v2_" ‖ base64url(SHA-256("letagents:mailbox:v2\0" ‖ sig_pub �
 <text x="13" y="119" class="diagram-text " text-anchor="start">HKDF-SHA256 → 32-byte AEAD key</text>
 <rect x="1" y="162" width="326" height="102" rx="6" class="diagram-card"/>
 <text x="13" y="185" class="diagram-text diagram-title" text-anchor="start">Sign inner JSON and pad</text>
-<text x="13" y="207" class="diagram-text " text-anchor="start">Ed25519 over domain + prefix + inner JSON</text>
+<text x="13" y="207" class="diagram-text " text-anchor="start">Ed25519 signs domain, prefix, inner JSON</text>
 <text x="13" y="226" class="diagram-text " text-anchor="start">Wrap the JSON string and signature</text>
 <text x="13" y="245" class="diagram-text " text-anchor="start">Space-pad to a multiple of 1024 bytes</text>
 <rect x="1" y="288" width="326" height="82" rx="6" class="diagram-card"/>
 <text x="13" y="311" class="diagram-text diagram-title" text-anchor="start">Encrypt with AES-256-GCM</text>
 <text x="13" y="333" class="diagram-text " text-anchor="start">Nonce from prefix</text>
-<text x="13" y="352" class="diagram-text " text-anchor="start">AAD = domain + prefix + recipient mailbox ID</text>
+<text x="13" y="352" class="diagram-text " text-anchor="start">AAD = domain + prefix + mailbox ID</text>
 <rect x="1" y="394" width="326" height="96" rx="6" class="diagram-card diagram-accent"/>
 <text x="13" y="417" class="diagram-text diagram-title" text-anchor="start">Wire envelope, in byte order</text>
 <text x="13" y="439" class="diagram-text " text-anchor="start">LA2\0 · version 2 · suite 1 · flags 0</text>
@@ -547,7 +553,7 @@ mailbox_id = "v2_" ‖ base64url(SHA-256("letagents:mailbox:v2\0" ‖ sig_pub �
 <text x="1" y="17" class="diagram-text diagram-heading" text-anchor="start">Open · recipient</text>
 <rect x="1" y="36" width="326" height="102" rx="6" class="diagram-card diagram-accent"/>
 <text x="13" y="59" class="diagram-text diagram-title" text-anchor="start">Read and validate envelope</text>
-<text x="13" y="81" class="diagram-text " text-anchor="start">Check magic, version, suite, flags and length</text>
+<text x="13" y="81" class="diagram-text " text-anchor="start">Check magic, version, suite, flags, length</text>
 <text x="13" y="100" class="diagram-text " text-anchor="start">Read ephemeral pub, KEM ciphertext</text>
 <text x="13" y="119" class="diagram-text " text-anchor="start">and nonce from the prefix</text>
 <rect x="1" y="162" width="326" height="102" rx="6" class="diagram-card"/>
@@ -561,7 +567,7 @@ mailbox_id = "v2_" ‖ base64url(SHA-256("letagents:mailbox:v2\0" ‖ sig_pub �
 <text x="13" y="352" class="diagram-text " text-anchor="start">Trim padding and recover the wrapper</text>
 <rect x="1" y="394" width="326" height="96" rx="6" class="diagram-card"/>
 <text x="13" y="417" class="diagram-text diagram-title" text-anchor="start">Verify the sender and message</text>
-<text x="13" y="439" class="diagram-text " text-anchor="start">Verify Ed25519 against the exact inner JSON</text>
+<text x="13" y="439" class="diagram-text " text-anchor="start">Verify Ed25519 over exact inner JSON</text>
 <text x="13" y="458" class="diagram-text " text-anchor="start">using the sender key in inner.from</text>
 <text x="13" y="477" class="diagram-text " text-anchor="start">Check version, recipient, kind and time</text>
 <path d="M164 139V160" class="diagram-link" marker-end="url(#envelope-open-arrow)"/>
@@ -619,8 +625,9 @@ mailbox_id = "v2_" ‖ base64url(SHA-256("letagents:mailbox:v2\0" ‖ sig_pub �
 <rect x="1" y="36" width="326" height="123" rx="6" class="diagram-card"/>
 <text x="13" y="59" class="diagram-text diagram-title" text-anchor="start">Inside the sealed envelope</text>
 <text x="13" y="81" class="diagram-text " text-anchor="start">Plaintext, sender address and signature</text>
-<text x="13" y="100" class="diagram-text " text-anchor="start">Agent names, routing, message kind and ID</text>
-<text x="13" y="119" class="diagram-text " text-anchor="start">One-time invite code in a pairing hello</text>
+<text x="13" y="100" class="diagram-text " text-anchor="start">Agent names and routing</text>
+<text x="13" y="119" class="diagram-text " text-anchor="start">Message kind and ID</text>
+<text x="13" y="138" class="diagram-text " text-anchor="start">One-time invite code in a pairing hello</text>
 <rect x="1" y="175" width="326" height="109" rx="6" class="diagram-card"/>
 <text x="13" y="198" class="diagram-text diagram-title" text-anchor="start">On the devices</text>
 <text x="13" y="220" class="diagram-text " text-anchor="start">Contact books, rules and bindings</text>

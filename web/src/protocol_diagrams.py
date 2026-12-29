@@ -23,6 +23,7 @@ class Diagram:
             f'<rect x="{x}" y="{y}" width="{width}" height="{height}" rx="6" class="{style}"/>'
         )
         self.label(x + 12, y + 23, title, style="diagram-title")
+        # SVG labels use explicit lines so each can leave room for wider fallback fonts.
         for index, line in enumerate(lines):
             if line:
                 self.label(x + 12, y + 45 + 19 * index, line)
@@ -58,8 +59,8 @@ def overview():
     wide = Diagram("overview-wide", 108, width=700, layout="diagram-wide")
     cards = (
         ("Machine A", "Agents use CLI / MCP", "or pi-intercom locally", "Daemon signs and seals"),
-        ("Relay mailbox", "Checks drop and header", "Queues sealed envelopes", "Assigns sequence numbers"),
-        ("Machine B", "Daemon opens the mail", "Checks contacts and rules", "Routes to agent or inbox"),
+        ("Relay mailbox", "Checks drop and header", "Queues sealed mail", "Sets sequence numbers"),
+        ("Machine B", "Daemon opens the mail", "Checks contacts, rules", "Routes to agent or inbox"),
     )
     for index, card in enumerate(cards):
         narrow.card(1, 1 + 146 * index, 326, 103, *card, accent=index == 1)
@@ -82,12 +83,14 @@ def overview():
 def identity():
     mailbox = Diagram("identity-mailbox", 310)
     mailbox.label(1, 17, "Device keys and mailbox commitment", style="diagram-heading")
-    for x, title, algorithm in ((1, "sig", "Ed25519"), (112, "box", "X25519"), (223, "kem", "ML-KEM-768")):
-        mailbox.card(x, 36, 104, 61, title, algorithm)
-    mailbox.line("M53 98V233", arrow=True)
-    mailbox.line("M164 98V117H275V98 M220 117V139", arrow=True)
-    mailbox.card(109, 141, 218, 63, "aux_hash", "SHA-256 of box pub + kem pub")
-    mailbox.line("M220 205V233", arrow=True)
+    for x, width, title, algorithm in (
+        (1, 100, "sig", "Ed25519"), (108, 100, "box", "X25519"), (215, 112, "kem", "ML-KEM-768"),
+    ):
+        mailbox.card(x, 36, width, 61, title, algorithm)
+    mailbox.line("M51 98V233", arrow=True)
+    mailbox.line("M158 98V117H271V98 M220 117V129", arrow=True)
+    mailbox.card(109, 131, 218, 82, "aux_hash", "SHA-256 of box and kem", "public keys")
+    mailbox.line("M220 214V233", arrow=True)
     mailbox.card(1, 235, 326, 73, "v2_ mailbox ID",
                  "SHA-256 of sig pub + aux_hash, encoded", "as base64url with the v2_ prefix", accent=True)
 
@@ -97,7 +100,7 @@ def identity():
                  "SHA-256 of sig, box and kem public keys", "First 20 bytes → unpadded base32",
                  "Eight groups of four characters")
     address.card(1, 166, 326, 142, "Drop codes",
-                 "16-byte shared or dedicated send capability",
+                 "16-byte send capability", "Shared or dedicated",
                  "Sent as x-la-drop on submission",
                  "Relay stores hashes and dedicated expiries")
     return figure("protocol-identity", "One identity per device.",
@@ -107,18 +110,18 @@ def identity():
 
 
 def pairing():
-    narrow = Diagram("pairing-narrow", 600, layout="diagram-narrow")
+    narrow = Diagram("pairing-narrow", 619, layout="diagram-narrow")
     wide = Diagram("pairing-wide", 378, width=700, layout="diagram-wide")
     steps = (
-        ("Inviter creates la2. invite", "One use · seven days",
-         "Register expiring drop hash", "Fallback to shared drop"),
-        ("Out-of-band handoff", "Share the full invite", "Compare safety numbers"),
-        ("Joiner seals a hello", "Adds inviter locally and sends", "invite code + own full address"),
+        ("Inviter creates invite", "One use · seven days",
+         "Set expiring drop hash", "Fallback to shared drop"),
+        ("Out-of-band handoff", "Share the full la2. invite", "Compare safety numbers"),
+        ("Joiner seals a hello", "Adds inviter locally", "Sends invite code and", "own full address"),
         ("Inviter opens and verifies hello", "Eligible unknown sender",),
     )
-    for step, (y, h) in zip(steps, ((1, 98), (123, 79), (226, 79), (329, 61))):
+    for step, (y, h) in zip(steps, ((1, 98), (123, 79), (226, 98), (348, 61))):
         narrow.card(1, y, 326, h, *step)
-    for start, end in ((100, 121), (203, 224), (306, 327)):
+    for start, end in ((100, 121), (203, 224), (325, 346)):
         narrow.line(f"M164 {start}V{end}", arrow=True)
     for step, x in zip(steps[:3], (1, 244, 487)):
         wide.card(x, 1, 212, 102, *step)
@@ -128,7 +131,7 @@ def pairing():
     wide.card(182, 147, 336, 61, *steps[3])
 
     for diagram, top, fork, left, right, width, height in (
-        (narrow, 391, 413, 1, 169, 158, 154),
+        (narrow, 410, 432, 1, 169, 158, 154),
         (wide, 209, 231, 49, 363, 288, 113),
     ):
         center = diagram.width // 2
@@ -140,11 +143,11 @@ def pairing():
         diagram.label(left + width // 2, fork + 19, "Valid invite", anchor="middle")
         diagram.label(right + width // 2, fork + 19, "No valid invite", anchor="middle")
         if diagram is narrow:
-            diagram.card(left, y, width, height, "Accept as contact", "Consume invite",
+            diagram.card(left, y, width, height, "Accept contact", "Consume invite",
                          "Promote dedicated", "drop to no expiry", "Apply binding from", "invite_binds.json", accent=True)
             diagram.card(right, y, width, height, "Contact request", "Save locally for", "human approval")
         else:
-            diagram.card(left, y, width, height, "Accept as contact", "Consume the invite",
+            diagram.card(left, y, width, height, "Accept contact", "Consume the invite",
                          "Promote dedicated drop to no expiry", "Apply binding from invite_binds.json", accent=True)
             diagram.card(right, y, width, height, "Contact request", "Save locally for human approval")
 
@@ -161,10 +164,10 @@ def sealing():
               "Ephemeral X25519 + ML-KEM-768", "encapsulation to the recipient’s keys",
               "HKDF-SHA256 → 32-byte AEAD key")
     seal.card(1, 162, 326, 102, "Sign inner JSON and pad",
-              "Ed25519 over domain + prefix + inner JSON",
+              "Ed25519 signs domain, prefix, inner JSON",
               "Wrap the JSON string and signature", "Space-pad to a multiple of 1024 bytes")
     seal.card(1, 288, 326, 82, "Encrypt with AES-256-GCM",
-              "Nonce from prefix", "AAD = domain + prefix + recipient mailbox ID")
+              "Nonce from prefix", "AAD = domain + prefix + mailbox ID")
     seal.card(1, 394, 326, 96, "Wire envelope, in byte order",
               r"LA2\0 · version 2 · suite 1 · flags 0",
               "Ephemeral pub · KEM ciphertext · nonce", "Ciphertext + 16-byte tag", accent=True)
@@ -174,7 +177,7 @@ def sealing():
     opening = Diagram("envelope-open", 492)
     opening.label(1, 17, "Open · recipient", style="diagram-heading")
     opening.card(1, 36, 326, 102, "Read and validate envelope",
-                 "Check magic, version, suite, flags and length",
+                 "Check magic, version, suite, flags, length",
                  "Read ephemeral pub, KEM ciphertext", "and nonce from the prefix", accent=True)
     opening.card(1, 162, 326, 102, "Derive the same AEAD key",
                  "X25519 with the recipient’s private key",
@@ -183,7 +186,7 @@ def sealing():
                  "Use the same nonce and AAD",
                  "Trim padding and recover the wrapper")
     opening.card(1, 394, 326, 96, "Verify the sender and message",
-                 "Verify Ed25519 against the exact inner JSON",
+                 "Verify Ed25519 over exact inner JSON",
                  "using the sender key in inner.from", "Check version, recipient, kind and time")
     for start, end in ((139, 160), (265, 286), (371, 392)):
         opening.line(f"M164 {start}V{end}", arrow=True)
@@ -203,7 +206,7 @@ def delivery():
                "x-la-body-hash required for drop updates")
     inbox.line("M164 140V161", arrow=True)
     inbox.card(1, 163, 326, 82, "Relay checks ownership",
-               "Derive v2_ mailbox ID from the proof", "Verify matching ID, signature and timestamp")
+               "Match proof-derived ID to requested ID", "Verify signature and timestamp")
     inbox.line("M164 246V267", arrow=True)
     inbox.card(1, 269, 326, 109, "Inbox returns sequence + envelope",
                "WSS · queued mail → ready → new mail",
@@ -213,11 +216,11 @@ def delivery():
     ack = Diagram("delivery-ack", 430)
     ack.label(1, 17, "Handle locally and acknowledge", style="diagram-heading")
     ack.card(1, 36, 158, 209, "Native daemon",
-             "Save deliverable mail", "and its replay ID", "in one spool update.",
-             "Confirm directory", "sync before ack.", "", "Can ack unreadable", "envelopes.")
+             "Save deliverable", "mail and replay ID", "in one spool write.",
+             "Confirm directory", "sync before ack.", "", "May ack mail it", "cannot open.")
     ack.card(169, 36, 158, 209, "la.mjs",
-             "Open and handle.", "Save fresh IDs in", "seen.json and any",
-             "contact/request state.", "", "Leave unopened or", "deferred mail queued.")
+             "Open and handle.", "Save fresh IDs in", "seen.json and save",
+             "contact or request", "state.", "", "Leave unopened", "or deferred mail", "queued.")
     ack.line("M80 246V261H248V246 M164 261V278", arrow=True)
     ack.card(1, 280, 326, 82, "Ack by sequence number",
              "WSS · ack frame on the owner connection", "HTTPS · signed POST to /v2/ack/<id>")
@@ -245,7 +248,7 @@ def visibility():
     device.label(1, 17, "Private to the devices", style="diagram-heading")
     device.card(1, 36, 326, 123, "Inside the sealed envelope",
                 "Plaintext, sender address and signature",
-                "Agent names, routing, message kind and ID",
+                "Agent names and routing", "Message kind and ID",
                 "One-time invite code in a pairing hello")
     device.card(1, 175, 326, 109, "On the devices",
                 "Contact books, rules and bindings", "Drop-code mapping to named contacts",
