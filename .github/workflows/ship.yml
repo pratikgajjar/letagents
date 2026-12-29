@@ -64,6 +64,8 @@ jobs:
           mkdir -p "$HOME/.local/bin"
           install -m 755 "$RUNNER_TEMP/$archive/cargo-audit" "$HOME/.local/bin/cargo-audit"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: test audit failure on incomplete yank checks
+        run: bash tests/audit.sh
       - name: audit cli and relay lockfiles
         run: bash .github/scripts/audit.sh
 

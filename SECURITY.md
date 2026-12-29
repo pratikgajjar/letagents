@@ -51,4 +51,6 @@ The operator can delay or drop mail, and record envelopes. Envelopes between two
 
 Dependabot (`.github/dependabot.yml`) proposes weekly updates for the Rust crates in `cli/` and `relay/`, the npm test package in `tests/aisdk/`, and GitHub Actions. GitHub Actions are pinned to full commit SHAs, and CI builds use the committed lockfiles (`--locked`).
 
-`bash .github/scripts/audit.sh` audits both lockfiles on every pull request, on every push to `main`, and daily. Vulnerabilities and yanked crates fail the check; unmaintained crates are reported as warnings. RUSTSEC-2026-0620 is excepted only while every locked `curve25519-dalek` contains the upstream fix: the advisory database lists `>=5.1.0`, but the 4.1.4 release backported the same fix.
+`bash .github/scripts/audit.sh` audits both lockfiles on every pull request, on every push to `main`, and daily. Vulnerabilities, yanked crates, and incomplete yank checks all fail the audit. Unmaintained crates are reported as warnings. RUSTSEC-2026-0620 is excepted only while every locked `curve25519-dalek` contains the upstream fix: the advisory database lists `>=5.1.0`, but the 4.1.4 release backported the same fix.
+
+Local runs can pass `--db PATH --no-fetch` to use a local advisory database and cached crates.io index. The script requires terminal output with quiet mode disabled so it can detect index errors. CI tests both an unavailable index and missing index entries with `bash tests/audit.sh`.
