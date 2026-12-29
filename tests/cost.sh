@@ -79,8 +79,10 @@ text = text[:start] + """async fn presence_loop(hub: Arc<Hub>) {
         if last.as_ref() == Some(&key) {
             continue;
         }
+        let Some(all) = logged(store::contacts()) else {
+            continue;
+        };
         last = Some(key);
-        let all = store::contacts();
         for (name, contact) in &all {
             if store::may_see_roster(contact) {
                 let theirs = roster_for(&roster, name, &all);
