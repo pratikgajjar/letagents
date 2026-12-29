@@ -164,13 +164,9 @@ pub fn drop_invite(invite_code: &str) -> Result<()> {
     })
 }
 
-/// The drop code of an invite that was just redeemed: it becomes the new contact's code.
-pub fn take_invite(invite_code: &str) -> Result<Option<String>> {
-    update(|s| {
-        Ok(s.invites
-            .remove(&store::invite_key(invite_code))
-            .map(|i| i.drop))
-    })
+/// Read under the state lock before redemption spends the invite.
+pub fn drop_for_invite(key: &str) -> Result<Option<String>> {
+    Ok(state()?.invites.get(key).map(|i| i.drop.clone()))
 }
 
 /// Add the drop fields to a message for contact `c`: `drop_ok` (we write to it with this code) and, until it

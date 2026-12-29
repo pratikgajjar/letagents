@@ -1,7 +1,7 @@
 //! Local state in ~/.letagents (or $LETAGENTS_HOME): identity, contacts, pending requests, seen ids.
 
 use crate::crypto::{
-    b64, new_kem_seed, now_ms, sha256, unb64_secret, Identity, Peer, MAX_AGE_MS, RULE_KINDS,
+    b64, new_kem_seed, now_ms, sha256, unb64_secret, Identity, Inner, Peer, MAX_AGE_MS, RULE_KINDS,
 };
 use anyhow::{bail, Context, Result};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -51,6 +51,14 @@ pub fn ensure_home() -> Result<()> {
 }
 
 fn write_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+    write_atomic_with_sync(path, value, File::sync_all)
+}
+
+fn write_atomic_with_sync<T: Serialize>(
+    path: &Path,
+    value: &T,
+    sync_dir: impl FnOnce(&File) -> std::io::Result<()>,
+) -> Result<()> {
     let parent = path.parent().expect("state path has a parent");
     let dir = File::open(parent)?;
     let (tmp, mut file) = loop {
@@ -73,13 +81,22 @@ fn write_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
         file.write_all(&bytes)?;
         file.sync_all()?;
         fs::rename(&tmp, path)?;
-        dir.sync_all()?;
         Ok(())
     })();
-    if result.is_err() {
+    if let Err(err) = result {
         let _ = fs::remove_file(&tmp);
+        return Err(err);
     }
-    result
+    // Rename committed the new state. Keep callers in step with the destination even
+    // if the filesystem cannot confirm that the directory entry will survive power loss.
+    if let Err(e) = sync_dir(&dir) {
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "warning: could not sync directory after replacing {}: {e}",
+            path.display()
+        );
+    }
+    Ok(())
 }
 
 /// Opened in place, never replaced, so processes always lock the same file.
@@ -348,6 +365,20 @@ pub fn state_lock() -> Result<File> {
     lock_file(&path("state.lock"))
 }
 
+/// The daemon keeps its spool in memory. Only one daemon or standalone check may own it.
+pub fn inbox_lock() -> Result<File> {
+    ensure_home()?;
+    let lock = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(path("inbox.lock"))?;
+    lock.try_lock()
+        .context("could not lock the inbox (a daemon or another check may be running)")?;
+    Ok(lock)
+}
+
 /// Read-modify-write contacts.json under the lock. Return false to skip an unchanged write.
 pub fn update_contacts(f: impl FnOnce(&mut Contacts) -> Result<bool>) -> Result<bool> {
     let _guard = state_lock()?;
@@ -357,20 +388,6 @@ pub fn update_contacts(f: impl FnOnce(&mut Contacts) -> Result<bool>) -> Result<
         write("contacts.json", &all)?;
     }
     Ok(changed)
-}
-
-/// Use an invite code: true once if it exists and has not expired; it is deleted either way.
-pub fn redeem_invite(code: Option<&str>) -> Result<Option<&str>> {
-    let Some(code) = code else { return Ok(None) };
-    let _guard = state_lock()?;
-    let mut all: Invites = read("invites.json")?;
-    let before = all.len();
-    let hit = all.remove(&invite_key(code)).is_some_and(|exp| exp > now_ms());
-    all.retain(|_, exp| *exp > now_ms());
-    if all.len() != before {
-        write("invites.json", &all)?;
-    }
-    Ok(hit.then_some(code))
 }
 
 /// An invite is an address with a 5th part, the code: `la1.<sig>.<box>.<drop>.<code>`.
@@ -383,15 +400,110 @@ pub fn split_invite(addr: &str) -> (String, Option<String>) {
     }
 }
 
-/// Add the sender of a hello that carried a valid invite code. Name: its claimed name, made unique.
-/// `our_drop`: the invite's drop code, which the joiner already writes with; it becomes this contact's code.
-/// A binding kept with the invite (`invite --agent`) is applied in the same write, so no message can come
-/// in between. Returns the name and the bound agent.
-pub fn accept_invited(sender: &Peer, claimed_name: &str, our_drop: Option<String>, code: &str) -> Result<(String, Option<String>)> {
-    let base: String = claimed_name.chars().filter(|c| c.is_ascii_alphanumeric() || "-_".contains(*c)).take(32).collect();
-    let base = if base.is_empty() { "agent".to_string() } else { base };
+#[derive(Clone, Serialize, Deserialize)]
+pub struct InvitedContact {
+    pub name: String,
+    pub bound: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Redemption {
+    hello: String,
+    sender: String,
+    expires: i64,
+    drop: Option<String>,
+    bind: Option<BindSpec>,
+    accepted: Option<InvitedContact>,
+}
+
+/// Reserve an invite for this signed hello before spending it. Redelivery can finish
+/// saving the contact or report the same admission if the local notice failed.
+pub fn redeem_hello(inner: &Inner, sender: &Peer) -> Result<Option<InvitedContact>> {
+    redeem_hello_with_save(inner, sender, |all| write("contacts.json", all))
+}
+
+pub(crate) fn redeem_hello_with_save(
+    inner: &Inner,
+    sender: &Peer,
+    save_contacts: impl FnOnce(&Contacts) -> Result<()>,
+) -> Result<Option<InvitedContact>> {
+    let Some(code) = &inner.invite else {
+        return Ok(None);
+    };
+    let key = invite_key(code);
     let _guard = state_lock()?;
     let mut all = contacts()?;
+    let mut invites: Invites = read("invites.json")?;
+    let mut redemptions: BTreeMap<String, Redemption> = read("invite_redemptions.json")?;
+    let now = now_ms();
+    redemptions.retain(|_, redemption| redemption.expires >= now);
+    if !redemptions.contains_key(&key) {
+        let Some(expiry) = invites.get(&key).copied().filter(|expiry| *expiry > now) else {
+            return Ok(None);
+        };
+        match contact_of(&all, sender) {
+            Err(reason) if reason.starts_with("unknown sender") => {}
+            _ => return Ok(None),
+        }
+        let binds: InviteBinds = read("invite_binds.json")?;
+        redemptions.insert(
+            key.clone(),
+            Redemption {
+                hello: inner.id.clone(),
+                sender: sender.address(false),
+                expires: expiry.max(inner.ts + MAX_AGE_MS),
+                drop: crate::drops::drop_for_invite(&key)?,
+                bind: binds.get(&key).cloned(),
+                accepted: None,
+            },
+        );
+        write("invite_redemptions.json", &redemptions)?;
+    }
+    let redemption = redemptions.get_mut(&key).unwrap();
+    if redemption.hello != inner.id || !Peer::parse(&redemption.sender)?.same_keys(sender) {
+        return Ok(None);
+    }
+    if let Some(accepted) = &redemption.accepted {
+        return Ok(Some(accepted.clone()));
+    }
+    if invites.remove(&key).is_some() {
+        write("invites.json", &invites)?;
+    }
+    let accepted = match contact_of(&all, sender) {
+        Ok((name, contact)) => InvitedContact {
+            name,
+            bound: contact.bind.map(|b| b.agent),
+        },
+        Err(reason) if reason.starts_with("unknown sender") => {
+            let accepted = add_invited_contact(
+                &mut all,
+                sender,
+                &inner.body,
+                redemption.drop.clone(),
+                redemption.bind.clone(),
+            );
+            save_contacts(&all)?;
+            accepted
+        }
+        Err(reason) => bail!("could not finish invite redemption: {reason}"),
+    };
+    redemption.accepted = Some(accepted.clone());
+    redemption.drop = None;
+    redemption.bind = None;
+    write("invite_redemptions.json", &redemptions)?;
+    Ok(Some(accepted))
+}
+
+/// The binding and the invite's drop code become part of the initial contact write.
+fn add_invited_contact(
+    all: &mut Contacts,
+    sender: &Peer,
+    claimed_name: &str,
+    our_drop: Option<String>,
+    spec: Option<BindSpec>,
+) -> InvitedContact {
+    let base: String = claimed_name.chars().filter(|c| c.is_ascii_alphanumeric() || "-_".contains(*c)).take(32).collect();
+    let base = if base.is_empty() { "agent".to_string() } else { base };
     let mut name = base.clone();
     let mut n = 2;
     while all.contains_key(&name) {
@@ -401,13 +513,11 @@ pub fn accept_invited(sender: &Peer, claimed_name: &str, our_drop: Option<String
     let allow = RULE_KINDS.iter().map(|k| k.to_string()).collect();
     let our_drop_ok = our_drop.is_some();
     let mut c = Contact { address: sender.address(true), allow, added: now_ms(), our_drop, our_drop_ok, ..Default::default() };
-    let mut binds: InviteBinds = read("invite_binds.json")?;
     let mut bound = None;
-    if let Some(spec) = binds.remove(&invite_key(code)) {
-        write("invite_binds.json", &binds)?;
+    if let Some(spec) = spec {
         c.note = spec.note.as_deref().map(clean_note).filter(|n| !n.is_empty());
         if let Some(agent) = spec.agent {
-            if bound_to(&agent, &all).is_some() || all.contains_key(&agent) {
+            if bound_to(&agent, all).is_some() || all.contains_key(&agent) {
                 // The agent was bound to someone else since the invite was made: fail closed, reach no one.
                 c.rules = vec![AgentRule { from: "*".into(), to: "*".into(), allow: vec![] }];
             } else {
@@ -418,8 +528,7 @@ pub fn accept_invited(sender: &Peer, claimed_name: &str, our_drop: Option<String
         }
     }
     all.insert(name.clone(), c);
-    write("contacts.json", &all)?;
-    Ok((name, bound))
+    InvitedContact { name, bound }
 }
 
 /// A rule for one pair of agents. `*` matches any name; `prefix*` matches by prefix.
@@ -552,14 +661,41 @@ pub fn record_request(sender: &Peer, claimed_name: &str, ts: i64) -> Result<(Str
 }
 
 #[cfg(test)]
+pub(crate) fn isolated_test(name: &str) -> bool {
+    // module_path!() includes the crate name, while the test harness lists names relative to it.
+    let (_, name) = name.split_once("::").unwrap();
+    if std::env::var("LETAGENTS_ISOLATED_TEST").as_deref() == Ok(name) {
+        return true;
+    }
+    let dir = tests::TestDir::new();
+    let result = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name, "--nocapture"])
+        .env("LETAGENTS_ISOLATED_TEST", name)
+        .env("LETAGENTS_HOME", &dir.0)
+        .env("LETAGENTS_RELAY", "http://127.0.0.1:0")
+        .env("PI_CODING_AGENT_DIR", &dir.0)
+        .env("CODEX_HOME", &dir.0)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&result.stdout);
+    assert!(
+        result.status.success() && stdout.contains("1 passed"),
+        "{}\n{}",
+        stdout,
+        String::from_utf8_lossy(&result.stderr)
+    );
+    false
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::process::{Command, Stdio};
 
-    struct TestDir(PathBuf);
+    pub(super) struct TestDir(pub(super) PathBuf);
 
     impl TestDir {
-        fn new() -> Self {
+        pub(super) fn new() -> Self {
             let path =
                 std::env::temp_dir().join(format!("letagents-store-{}", uuid::Uuid::new_v4()));
             fs::create_dir(&path).unwrap();
@@ -643,6 +779,19 @@ mod tests {
         fs::create_dir(&blocked).unwrap();
         assert!(write_atomic(&blocked, &"cannot replace a directory").is_err());
         assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn rename_commits_even_when_directory_sync_fails() {
+        let dir = TestDir::new();
+        let path = dir.0.join("spool.json");
+        write_atomic(&path, &vec!["unread"]).unwrap();
+        write_atomic_with_sync(&path, &Vec::<String>::new(), |_| {
+            Err(std::io::Error::other("directory sync failed"))
+        })
+        .unwrap();
+        assert_eq!(read_optional::<Vec<String>>(&path).unwrap(), Some(vec![]));
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
     }
 
     #[test]

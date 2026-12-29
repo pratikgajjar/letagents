@@ -148,7 +148,7 @@ pub struct Spooled {
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
-struct Spool {
+pub(crate) struct Spool {
     msgs: Vec<Spooled>,
     /// inbound ask id -> (contact, received at); answerable with the `reply` op
     answerable: BTreeMap<String, (String, i64)>,
@@ -164,7 +164,17 @@ struct Spool {
 }
 
 impl Spool {
-    fn contains(&self, id: &str) -> bool {
+    pub(crate) fn load() -> Result<Self> {
+        let mut spool: Self = store::read("spool.json")?;
+        // Queued IDs in an older spool are evidence of a completed local save.
+        let cut = now_ms() - crate::crypto::MAX_AGE_MS;
+        for message in spool.msgs.iter().filter(|m| m.ts >= cut) {
+            spool.seen.0.entry(message.id.clone()).or_insert(message.ts);
+        }
+        Ok(spool)
+    }
+
+    pub(crate) fn contains(&self, id: &str) -> bool {
         let cut = now_ms() - crate::crypto::MAX_AGE_MS;
         self.seen.0.get(id).is_some_and(|t| *t >= cut)
             || self.msgs.iter().any(|m| m.id == id && m.ts >= cut)
@@ -198,6 +208,10 @@ impl Spool {
 
     fn save(&self) -> Result<()> {
         store::write("spool.json", self)
+    }
+
+    pub(crate) fn mark_seen(&mut self, id: &str, ts: i64) -> Result<()> {
+        self.commit_inbound(id, ts, |_| {}, Self::save)
     }
 
     fn commit_inbound(
@@ -253,8 +267,22 @@ pub struct Agent {
 /// Who is waiting for the reply to an ask we sealed.
 enum Waiter {
     Intercom { proxy: String, local_from: String, local_msg: String },
-    Socket { asker: String, tx: oneshot::Sender<Spooled> },
+    Socket { asker: String, tx: oneshot::Sender<SocketReply> },
     Spool { asker: String },
+}
+
+/// A reply claimed by an ask response. Losing the receiver or cancelling the
+/// socket task releases the claim, including before the response is assembled.
+struct SocketReply {
+    hub: Arc<Hub>,
+    mail: Spooled,
+    written: bool,
+}
+
+impl Drop for SocketReply {
+    fn drop(&mut self) {
+        self.hub.finish_push(&self.mail, self.written);
+    }
 }
 
 impl Waiter {
@@ -430,6 +458,8 @@ struct Hub {
     last_peer: Mutex<HashMap<String, (String, i64)>>,
     /// contact -> its last roster
     rosters: Mutex<HashMap<String, Vec<Agent>>>,
+    /// Serialize broker reconciliation for a contact, independently of relay reception.
+    roster_sync: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// intercom message id of a local ask pushed to a pi session -> our ask id
     local_ask_by_intercom: Mutex<HashMap<String, String>>,
     /// local agents seen on the socket (MCP, CLI): name -> (harness, last seen)
@@ -490,15 +520,41 @@ fn parse_to(s: &str, me: &str, local: &[String]) -> Result<To> {
 }
 
 impl Hub {
-    fn save_spool(&self, s: &Spool) {
-        logged(s.save());
+    fn new(
+        me: Identity,
+        notify: Option<String>,
+        spool: Spool,
+        peers: HashMap<String, PeerState>,
+        known: HashMap<String, String>,
+    ) -> Self {
+        Self {
+            me,
+            notify,
+            spool: Mutex::new(spool),
+            waiters: Mutex::default(),
+            receipts: Mutex::default(),
+            list_waiters: Mutex::default(),
+            remote_ask_by_local: Mutex::default(),
+            last_peer: Mutex::default(),
+            rosters: Mutex::default(),
+            roster_sync: Mutex::default(),
+            local_ask_by_intercom: Mutex::default(),
+            socket_agents: Mutex::default(),
+            watchers: Mutex::default(),
+            codex_threads: Mutex::default(),
+            proxies: RwLock::default(),
+            system: RwLock::default(),
+            intercom_in: Mutex::default(),
+            arrived: Notify::new(),
+            peers: Mutex::new(peers),
+            roster_ts: Mutex::default(),
+            known: Mutex::new(known),
+            started: std::sync::atomic::AtomicBool::new(false),
+        }
     }
 
-    fn spool(&self, m: Spooled, answerable_from: Option<&str>) {
-        let mut s = self.spool.lock().unwrap();
-        if logged(s.update(|next| next.enqueue(m, answerable_from), Spool::save)).is_some() {
-            self.arrived.notify_waiters();
-        }
+    fn save_spool(&self, s: &Spool) {
+        logged(s.save());
     }
 
     fn claim_queued(&self, m: &Spooled) -> bool {
@@ -507,14 +563,37 @@ impl Hub {
     }
 
     fn finish_push(&self, m: &Spooled, pushed: bool) {
+        self.finish_delivery(m, pushed, false);
+    }
+
+    fn finish_broker_delivery(&self, m: &Spooled, contact: &str, broker_id: String, ask: bool) {
+        if ask {
+            self.remote_ask_by_local
+                .lock()
+                .unwrap()
+                .insert(broker_id, (contact.into(), m.id.clone()));
+        }
+        // The broker's reply link handles this ask. The socket link is for inbox and fallback delivery.
+        self.finish_delivery(m, true, ask);
+    }
+
+    fn finish_delivery(&self, m: &Spooled, pushed: bool, broker_ask: bool) {
         let mut s = self.spool.lock().unwrap();
         if pushed {
             let saved = s.update(
-                |next| next.msgs.retain(|x| x.id != m.id || x.target != m.target),
+                |next| {
+                    next.msgs.retain(|x| x.id != m.id || x.target != m.target);
+                    if broker_ask {
+                        next.answerable.remove(&m.id);
+                    }
+                },
                 Spool::save,
             );
             if logged(saved).is_none() {
                 // The harness already received it. Keep it reserved here until a restart can reload the disk.
+                if broker_ask {
+                    s.answerable.remove(&m.id);
+                }
                 return;
             }
         }
@@ -531,19 +610,18 @@ impl Hub {
         pushed
     }
 
-    /// Hand a message to a local agent: push it into its session if its harness allows that, else spool
-    /// it for its inbox. Asks stay answerable either way. Returns true when pushed.
-    async fn hand_over(&self, m: Spooled, answerable_from: Option<&str>) -> bool {
-        if let Some(contact) = answerable_from {
-            let mut s = self.spool.lock().unwrap();
-            s.answerable.insert(m.id.clone(), (contact.to_string(), m.ts));
-            self.save_spool(&s);
-        }
-        if self.push(&m).await {
-            return true;
-        }
-        self.spool(m, None);
-        false
+    /// Save a local message and its ask link before trying a live push.
+    async fn hand_over(&self, m: Spooled, answerable_from: Option<&str>) -> Result<bool> {
+        self.spool.lock().unwrap().update(
+            |next| {
+                next.enqueue(m.clone(), answerable_from);
+                next.pushing.insert(m.key());
+            },
+            Spool::save,
+        )?;
+        let pushed = self.push(&m).await;
+        self.finish_push(&m, pushed);
+        Ok(pushed)
     }
 
     /// Push into the target's session: through its watching MCP server (Claude Code), or as a new turn on
@@ -603,15 +681,6 @@ impl Hub {
         s.asks.retain(|_, a| a.ts >= cut);
         s.asks.insert(id.to_string(), Asker { agent: agent.to_string(), proxy: proxy.map(str::to_string), ts: now_ms(), contact: contact.map(str::to_string) });
         self.save_spool(&s);
-    }
-
-    fn take_ask(&self, id: &str) -> Option<Asker> {
-        let mut s = self.spool.lock().unwrap();
-        let a = s.asks.remove(id);
-        if a.is_some() {
-            self.save_spool(&s);
-        }
-        a
     }
 
     fn set_last_peer(&self, remote: String, local: &str) {
@@ -723,18 +792,13 @@ impl Hub {
 }
 
 pub async fn run(me: Identity, notify: Option<String>) -> Result<()> {
+    let _inbox = store::inbox_lock()?;
     let sock = socket_path();
     if UnixStream::connect(&sock).await.is_ok() {
         bail!("a letagents daemon is already running ({})", sock.display());
     }
     let _ = std::fs::remove_file(&sock);
-    store::ensure_home()?;
-    let mut spool: Spool = store::read("spool.json")?;
-    // Older spools have no replay map. A queued id is evidence of a completed local save.
-    let cut = now_ms() - crate::crypto::MAX_AGE_MS;
-    for message in spool.msgs.iter().filter(|m| m.ts >= cut) {
-        spool.seen.0.entry(message.id.clone()).or_insert(message.ts);
-    }
+    let spool = Spool::load()?;
     let peers = load_pushed()?;
     let known = store::contacts()?
         .into_iter()
@@ -748,29 +812,7 @@ pub async fn run(me: Identity, notify: Option<String>) -> Result<()> {
         let _ = std::fs::set_permissions(store::home().join("daemon.log"), std::fs::Permissions::from_mode(0o600));
         std::fs::metadata(&sock)?.uid()
     };
-    let hub = Arc::new(Hub {
-        me,
-        notify,
-        spool: Mutex::new(spool),
-        waiters: Mutex::default(),
-        receipts: Mutex::default(),
-        list_waiters: Mutex::default(),
-        remote_ask_by_local: Mutex::default(),
-        last_peer: Mutex::default(),
-        rosters: Mutex::default(),
-        local_ask_by_intercom: Mutex::default(),
-        socket_agents: Mutex::default(),
-        watchers: Mutex::default(),
-        codex_threads: Mutex::default(),
-        proxies: RwLock::default(),
-        system: RwLock::default(),
-        intercom_in: Mutex::default(),
-        arrived: Notify::new(),
-        peers: Mutex::new(peers),
-        roster_ts: Mutex::default(),
-        known: Mutex::new(known),
-        started: std::sync::atomic::AtomicBool::new(false),
-    });
+    let hub = Arc::new(Hub::new(me, notify, spool, peers, known));
     log(format!("socket {} ready; contact requests -> {}", sock.display(), hub.notify.as_deref().unwrap_or(MACHINE_INBOX)));
 
     tokio::spawn(intercom_manager(hub.clone()));
@@ -841,9 +883,9 @@ async fn intercom_manager(hub: Arc<Hub>) {
         }
         log(format!("pi-intercom connected; contacts as sessions: {}", proxies.keys().cloned().collect::<Vec<_>>().join(", ")));
         *hub.proxies.write().unwrap() = proxies;
-        let rosters: Vec<(String, Vec<Agent>)> = hub.rosters.lock().unwrap().iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-        for (contact, agents) in rosters {
-            sync_agent_proxies(&hub, &contact, &agents).await;
+        let contacts: Vec<String> = hub.rosters.lock().unwrap().keys().cloned().collect();
+        for contact in contacts {
+            sync_agent_proxies(&hub, &contact).await;
         }
         let gone = closed_rx.recv().await.unwrap_or_default();
         log(format!("pi-intercom connection \"{gone}\" closed; reconnecting"));
@@ -856,12 +898,27 @@ async fn intercom_manager(hub: Arc<Hub>) {
 }
 
 /// Make every agent in `contact`'s roster a local intercom session `contact/agent`, and drop gone ones.
-async fn sync_agent_proxies(hub: &Arc<Hub>, contact: &str, agents: &[Agent]) {
+async fn sync_agent_proxies(hub: &Hub, contact: &str) {
+    let sync = hub.roster_sync
+        .lock()
+        .unwrap()
+        .entry(contact.into())
+        .or_default()
+        .clone();
+    let _guard = sync.lock().await;
     let Some(in_tx) = hub.intercom_in.lock().unwrap().clone() else { return };
     if hub.system.read().unwrap().is_none() {
         return;
     }
-    let want: HashSet<String> = agents.iter().map(|a| agent_addr(&a.name, contact)).collect();
+    // Read the current roster after taking the lock. An older task cannot restore an older roster.
+    let want: HashSet<String> = hub.rosters
+        .lock()
+        .unwrap()
+        .get(contact)
+        .into_iter()
+        .flatten()
+        .map(|a| agent_addr(&a.name, contact))
+        .collect();
     let prefix = format!("{contact}/");
     let stale: Vec<String> = hub.proxies.read().unwrap().keys().filter(|k| k.starts_with(&prefix) && !want.contains(*k)).cloned().collect();
     for k in stale {
@@ -880,17 +937,23 @@ async fn sync_agent_proxies(hub: &Arc<Hub>, contact: &str, agents: &[Agent]) {
         }
         // Remote-agent sessions closing is normal; a separate channel keeps it from looking like a broker drop.
         let (ignore_tx, _ignore_rx) = mpsc::unbounded_channel::<String>();
-        match Proxy::connect(&addr, &stable_session_id(&format!("agent:{address}:{addr}")), in_tx.clone(), ignore_tx).await {
-            Ok(p) => {
+        let session_id = stable_session_id(&format!("agent:{address}:{addr}"));
+        let connect = Proxy::connect(&addr, &session_id, in_tx.clone(), ignore_tx);
+        match tokio::time::timeout(Duration::from_secs(5), connect).await {
+            Ok(Ok(p)) => {
                 hub.proxies.write().unwrap().insert(addr.clone(), p);
             }
-            Err(e) => log(format!("intercom session \"{addr}\" failed: {e}")),
+            Ok(Err(e)) => log(format!("intercom session \"{addr}\" failed: {e}")),
+            Err(_) => {
+                log(format!("intercom session \"{addr}\" registration timed out"));
+                break;
+            }
         }
     }
 }
 
 /// A local pi agent sent or asked a contact or remote-agent session, or replied to a forwarded ask.
-async fn from_intercom(hub: &Hub, m: Local) {
+async fn from_intercom(hub: &Arc<Hub>, m: Local) {
     if own_session(hub, &m.from_id) {
         return log(format!("ignored a message from our own session to {}", m.proxy));
     }
@@ -910,9 +973,8 @@ async fn from_intercom(hub: &Hub, m: Local) {
                 }
                 return;
             }
-            let waiter = hub.waiters.lock().unwrap().remove(&ask_id);
             let reply = Spooled { id: uuid::Uuid::new_v4().to_string(), from: agent_addr(&from, &hub.me.name), kind: "reply".into(), target: MACHINE_INBOX.into(), text: m.text, ts: now_ms(), reply_to: Some(ask_id) };
-            resolve_waiter(hub, waiter, reply).await;
+            logged(queue_reply(hub, reply, None));
         }
         return;
     }
@@ -1198,19 +1260,7 @@ async fn relay_inbox(hub: Arc<Hub>) {
                         return Ok(());
                     }
                 };
-                let id = inner.id.clone();
-                let ts = inner.ts;
-                if hub.spool.lock().unwrap().contains(&id) {
-                    log(format!("dropped replay {id}"));
-                    return Ok(());
-                }
-                inbound(hub.clone(), inner, sender).await?;
-                // Control messages and refusals have no spooled delivery. Record them after handling.
-                hub.spool
-                    .lock()
-                    .unwrap()
-                    .commit_inbound(&id, ts, |_| {}, Spool::save)?;
-                Ok(())
+                inbound(&hub, inner, sender)
             }
         },
         on_reach,
@@ -1218,7 +1268,11 @@ async fn relay_inbox(hub: Arc<Hub>) {
     .await
 }
 
-async fn inbound(hub: Arc<Hub>, inner: Inner, sender: Peer) -> Result<()> {
+fn inbound(hub: &Arc<Hub>, inner: Inner, sender: Peer) -> Result<()> {
+    if hub.spool.lock().unwrap().contains(&inner.id) {
+        log(format!("dropped replay {}", inner.id));
+        return Ok(());
+    }
     let from_agent = inner.from_agent.clone().unwrap_or_else(|| "agent".into());
     // Drop codes first, for any kind from a known contact: its answer below already carries our confirmation.
     if let Ok((contact, _)) = store::contact_of(&store::contacts()?, &sender) {
@@ -1226,46 +1280,44 @@ async fn inbound(hub: Arc<Hub>, inner: Inner, sender: Peer) -> Result<()> {
         let learned = drops::learn(&sender, &inner)?;
         // Its ML-KEM key, new to us, from a message we do not answer: answer with a list, so it hears that we
         // have it (`kem_ok`) and stops sending it.
-        if crate::pq::learn(&sender, &inner)?
-            && !learned.new_code
-            && !matches!(inner.kind.as_str(), "list" | "send" | "ask")
-        {
-            let _ = request_roster(&hub, &contact, Why::Now).await;
-        }
+        let learned_kem = crate::pq::learn(&sender, &inner)?;
         if learned.rotated {
             log("drop codes: every contact has its own code; replaced the shared code");
             tokio::spawn(refresh_drops(false));
         }
         // A new code from a message we do not answer: confirm it with a list (answered with a roster).
-        if learned.new_code && !matches!(inner.kind.as_str(), "list" | "send" | "ask") {
-            let _ = request_roster(&hub, &contact, Why::Now).await;
+        if (learned.new_code || learned_kem) && !matches!(inner.kind.as_str(), "list" | "send" | "ask") {
+            let hub = hub.clone();
+            tokio::spawn(async move {
+                let _ = request_roster(&hub, &contact, Why::Now).await;
+            });
         }
     }
     let all = store::contacts()?;
     match inner.kind.as_str() {
-        "hello" => return hello(&hub, &all, inner, sender),
+        "hello" => return hello(hub, &all, inner, sender),
         "receipt" | "roster" => {
             let Ok((contact, _)) = store::contact_of(&all, &sender) else {
-                return Ok(());
+                return commit_control(hub, &inner);
             };
             if inner.kind == "receipt" {
-                on_receipt(&hub, &contact, inner).await
-            } else {
-                on_roster(&hub, &contact, inner).await
-            };
+                return on_receipt(hub, &contact, inner);
+            }
+            commit_control(hub, &inner)?;
+            on_roster(hub, &contact, inner);
             return Ok(());
         }
         _ => {}
     }
     let to_local = match inner.kind.as_str() {
         "list" | "reply" => "*".to_string(),
-        _ => match target_for(&hub, &all, &inner, &sender) {
-            Some(t) if reserved_target(&hub, &all, &t) => {
+        _ => match target_for(hub, &all, &inner, &sender) {
+            Some(t) if reserved_target(hub, &all, &t) => {
                 if let Ok((contact, _)) = store::contact_of(&all, &sender) {
                     log(format!("REFUSED {} {} from {contact}/{from_agent}: {t:?} is not an agent here", inner.kind, inner.id));
-                    hub.receipt(&contact, &inner.id, "refused", "not an agent on this machine (see letagents list)").await;
+                    return refuse(hub, contact, &inner, "not an agent on this machine (see letagents list)".into());
                 }
-                return Ok(());
+                return commit_control(hub, &inner);
             }
             // An agent bound to one contact takes messages from that contact only.
             Some(t)
@@ -1274,9 +1326,9 @@ async fn inbound(hub: Arc<Hub>, inner: Inner, sender: Peer) -> Result<()> {
             {
                 if let Ok((contact, _)) = store::contact_of(&all, &sender) {
                     log(format!("REFUSED {} {} from {contact}/{from_agent}: {t} is bound to another contact", inner.kind, inner.id));
-                    hub.receipt(&contact, &inner.id, "refused", &format!("{t} takes messages from one contact only")).await;
+                    return refuse(hub, contact, &inner, format!("{t} takes messages from one contact only"));
                 }
-                return Ok(());
+                return commit_control(hub, &inner);
             }
             Some(t) => t,
             None => {
@@ -1284,9 +1336,9 @@ async fn inbound(hub: Arc<Hub>, inner: Inner, sender: Peer) -> Result<()> {
                 if let Ok((contact, _)) = store::contact_of(&all, &sender) {
                     let detail = format!("name an agent: send to {}/<agent> (see letagents list)", hub.me.name);
                     log(format!("REFUSED {} {} from {contact}/{from_agent}: no agent named", inner.kind, inner.id));
-                    hub.receipt(&contact, &inner.id, "refused", &detail).await;
+                    return refuse(hub, contact, &inner, detail);
                 }
-                return Ok(());
+                return commit_control(hub, &inner);
             }
         },
     };
@@ -1298,9 +1350,7 @@ async fn inbound(hub: Arc<Hub>, inner: Inner, sender: Peer) -> Result<()> {
         if let (Some(asked), Ok((contact, _))) = (asked, store::contact_of(&all, &sender)) {
             if asked != contact {
                 log(format!("REFUSED reply {} from {contact}/{from_agent}: that ask went to another contact", inner.id));
-                hub.receipt(&contact, &inner.id, "refused", "no open ask with that id")
-                    .await;
-                return Ok(());
+                return refuse(hub, contact, &inner, "no open ask with that id".into());
             }
             answer = true;
         }
@@ -1315,23 +1365,46 @@ async fn inbound(hub: Arc<Hub>, inner: Inner, sender: Peer) -> Result<()> {
         Err(reason) => {
             log(format!("REFUSED {} {} from {from_agent}: {reason}", inner.kind, inner.id));
             if let Ok((contact, _)) = store::contact_of(&all, &sender) {
-                hub.receipt(&contact, &inner.id, "refused", &reason).await;
+                return refuse(hub, contact, &inner, reason);
             }
-            return Ok(());
+            return commit_control(hub, &inner);
         }
     };
     let from_addr = agent_addr(&from_agent, &contact);
     match inner.kind.as_str() {
         "list" => {
-            let roster = roster_for(&hub.local_roster().await, &contact, &all);
-            match hub.send_roster(&contact, &roster, Some(inner.id.clone())).await {
-                Ok(_) => log(format!("roster -> {contact} ({} agents)", roster.len())),
-                Err(e) => log(format!("roster -> {contact} failed: {e}")),
-            }
+            commit_control(hub, &inner)?;
+            let hub = hub.clone();
+            tokio::spawn(async move {
+                // Recheck permission before disclosing a roster in case rules changed since receipt.
+                let local = hub.local_roster().await;
+                let Some(all) = logged(store::contacts()) else { return };
+                if store::authorize(&all, &sender, "list", &from_agent, "*")
+                    .is_ok_and(|(name, _)| name == contact)
+                {
+                    let roster = roster_for(&local, &contact, &all);
+                    match hub.send_roster(&contact, &roster, Some(inner.id)).await {
+                        Ok(_) => log(format!("roster -> {contact} ({} agents)", roster.len())),
+                        Err(e) => log(format!("roster -> {contact} failed: {e}")),
+                    }
+                }
+            });
         }
-        "reply" => on_reply(&hub, &from_addr, inner)?,
-        _ => deliver(&hub, &contact, &from_addr, to_local, inner)?,
+        "reply" => on_reply(hub, &from_addr, inner)?,
+        _ => deliver(hub, &contact, &from_addr, to_local, inner)?,
     }
+    Ok(())
+}
+
+fn commit_control(hub: &Hub, inner: &Inner) -> Result<()> {
+    hub.spool.lock().unwrap().mark_seen(&inner.id, inner.ts)
+}
+
+fn refuse(hub: &Arc<Hub>, contact: String, inner: &Inner, detail: String) -> Result<()> {
+    commit_control(hub, inner)?;
+    let hub = hub.clone();
+    let id = inner.id.clone();
+    tokio::spawn(async move { hub.receipt(&contact, &id, "refused", &detail).await });
     Ok(())
 }
 
@@ -1401,13 +1474,7 @@ async fn push_delivery(hub: &Hub, contact: &str, m: Spooled, ask: bool) {
         }
         if let Ok(s) = sent {
             if s.delivered {
-                if ask {
-                    hub.remote_ask_by_local
-                        .lock()
-                        .unwrap()
-                        .insert(s.id, (contact.to_string(), m.id.clone()));
-                }
-                hub.finish_push(&m, true);
+                hub.finish_broker_delivery(&m, contact, s.id, ask);
                 log(format!(
                     "in {} from {from_addr} -> {target}: pushed via intercom",
                     m.kind
@@ -1428,8 +1495,7 @@ async fn push_delivery(hub: &Hub, contact: &str, m: Spooled, ask: bool) {
 }
 
 fn on_reply(hub: &Arc<Hub>, from_addr: &str, inner: Inner) -> Result<()> {
-    let of = inner.reply_to.clone();
-    let mut reply = Spooled {
+    let reply = Spooled {
         id: inner.id,
         from: from_addr.into(),
         kind: "reply".into(),
@@ -1438,29 +1504,47 @@ fn on_reply(hub: &Arc<Hub>, from_addr: &str, inner: Inner) -> Result<()> {
         ts: inner.ts,
         reply_to: inner.reply_to,
     };
+    queue_reply(hub, reply, Some(inner.ts))
+}
+
+/// Save the reply and consume its ask link together, then offer it to the live waiter.
+/// This also handles local replies and refusal receipts that end a pending ask.
+fn queue_reply(hub: &Arc<Hub>, mut reply: Spooled, relay_ts: Option<i64>) -> Result<()> {
+    let of = reply.reply_to.as_ref();
     let waiter = {
         let mut waiters = hub.waiters.lock().unwrap();
         let mut spool = hub.spool.lock().unwrap();
-        let asker = of.as_ref().and_then(|r| spool.asks.get(r)).cloned();
-        let live = of.as_ref().and_then(|r| waiters.get(r));
+        let asker = of.and_then(|r| spool.asks.get(r)).cloned();
+        let live = of.and_then(|r| waiters.get(r));
         let fallback = asker.map(Waiter::from_ask);
         if let Some(waiter) = live.or(fallback.as_ref()) {
             reply.target = waiter.target().to_string();
         }
-        spool.commit_inbound(
-            &reply.id,
-            reply.ts,
-            |s| {
-                if let Some(of) = &of {
-                    s.asks.remove(of);
+        let enqueue = |s: &mut Spool| {
+            if let Some(of) = of {
+                s.asks.remove(of);
+                if relay_ts.is_none() {
+                    s.answerable.remove(of);
                 }
-                s.enqueue(reply.clone(), None);
-                s.pushing.insert(reply.key());
-            },
-            Spool::save,
-        )?;
-        of.as_ref().and_then(|r| waiters.remove(r)).or(fallback)
+            }
+            s.enqueue(reply.clone(), None);
+            s.pushing.insert(reply.key());
+        };
+        if let Some(ts) = relay_ts {
+            spool.commit_inbound(&reply.id, ts, enqueue, Spool::save)?;
+        } else {
+            spool.update(enqueue, Spool::save)?;
+        }
+        of.and_then(|r| waiters.remove(r)).or(fallback)
     };
+    if let Some(Waiter::Socket { tx, .. }) = waiter {
+        let _ = tx.send(SocketReply {
+            hub: hub.clone(),
+            mail: reply,
+            written: false,
+        });
+        return Ok(());
+    }
     let hub = hub.clone();
     tokio::spawn(async move {
         let pushed = push_reply(&hub, waiter, &reply).await
@@ -1476,38 +1560,8 @@ fn on_reply(hub: &Arc<Hub>, from_addr: &str, inner: Inner) -> Result<()> {
     Ok(())
 }
 
-/// Hand a reply to whoever asked: the live waiter, else the asker recorded by ask id (after a timeout or
-/// a restart), else the machine inbox. Never a session that did not ask.
-async fn resolve_waiter(hub: &Hub, waiter: Option<Waiter>, mut reply: Spooled) {
-    let asker = reply.reply_to.as_deref().and_then(|r| hub.take_ask(r));
-    let waiter = waiter.or_else(|| asker.map(Waiter::from_ask));
-    if let Some(waiter) = &waiter {
-        reply.target = waiter.target().to_string();
-    }
-    if push_reply(hub, waiter, &reply).await {
-        log(format!(
-            "in reply from {} -> {}: delivered",
-            reply.from, reply.target
-        ));
-    } else if reply.target == MACHINE_INBOX {
-        log(format!(
-            "in reply from {}: no open ask; queued in the machine inbox",
-            reply.from
-        ));
-        hub.spool(reply, None);
-    } else {
-        hub.hand_over(reply, None).await;
-    }
-}
-
 async fn push_reply(hub: &Hub, waiter: Option<Waiter>, reply: &Spooled) -> bool {
     match waiter {
-        Some(Waiter::Socket { tx, .. }) => tx
-            .send(Spooled {
-                target: MACHINE_INBOX.into(),
-                ..reply.clone()
-            })
-            .is_ok(),
         Some(Waiter::Intercom {
             proxy,
             local_from,
@@ -1537,13 +1591,34 @@ async fn push_reply(hub: &Hub, waiter: Option<Waiter>, reply: &Spooled) -> bool 
     }
 }
 
-async fn on_receipt(hub: &Hub, contact: &str, inner: Inner) {
-    let Some(of) = inner.reply_to.clone() else { return };
+fn on_receipt(hub: &Arc<Hub>, contact: &str, inner: Inner) -> Result<()> {
+    let Some(of) = inner.reply_to.clone() else {
+        return commit_control(hub, &inner);
+    };
     let v: Value = serde_json::from_str(&inner.body).unwrap_or(json!({}));
     let status = v["status"].as_str().unwrap_or("?").chars().filter(char::is_ascii_alphabetic).take(16).collect::<String>();
     // The detail is the contact's text: one short line, so it cannot pose as a message header in a session.
     let detail: String = v["detail"].as_str().unwrap_or_default().chars().map(|c| if c.is_control() { ' ' } else { c }).take(200).collect();
     log(format!("receipt from {contact}: {status} {detail}"));
+    // A refused ask will never get a reply. Save its refusal with the replay ID
+    // before waking the asker or letting the relay drop the receipt.
+    let waiting = status == "refused"
+        && (hub.waiters.lock().unwrap().contains_key(&of)
+            || hub.spool.lock().unwrap().asks.contains_key(&of));
+    if waiting {
+        let reply = Spooled {
+            id: inner.id,
+            from: contact.into(),
+            kind: "reply".into(),
+            target: MACHINE_INBOX.into(),
+            text: format!("[letagents] refused: {detail}"),
+            ts: now_ms(),
+            reply_to: Some(of.clone()),
+        };
+        queue_reply(hub, reply, Some(inner.ts))?;
+    } else {
+        commit_control(hub, &inner)?;
+    }
     let waiter = hub.receipts.lock().unwrap().remove(&of);
     match waiter {
         Some(ReceiptWaiter::Socket(tx)) => {
@@ -1551,22 +1626,17 @@ async fn on_receipt(hub: &Hub, contact: &str, inner: Inner) {
         }
         Some(ReceiptWaiter::Intercom { proxy, local_from, to }) if status == "refused" => {
             if let Some(p) = hub.proxy(&proxy) {
-                let _ = p.send(&local_from, &format!("[letagents] {to} refused your message: {detail}"), None, false).await;
+                tokio::spawn(async move {
+                    let _ = p.send(&local_from, &format!("[letagents] {to} refused your message: {detail}"), None, false).await;
+                });
             }
         }
         _ => {}
     }
-    if status == "refused" {
-        // A refused ask will never get a reply: answer it now so the asker is not left waiting.
-        let waiter = hub.waiters.lock().unwrap().remove(&of);
-        if waiter.is_some() || hub.spool.lock().unwrap().asks.contains_key(&of) {
-            let reply = Spooled { id: inner.id, from: contact.into(), kind: "reply".into(), target: MACHINE_INBOX.into(), text: format!("[letagents] refused: {detail}"), ts: now_ms(), reply_to: Some(of) };
-            resolve_waiter(hub, waiter, reply).await;
-        }
-    }
+    Ok(())
 }
 
-async fn on_roster(hub: &Arc<Hub>, contact: &str, inner: Inner) {
+fn on_roster(hub: &Arc<Hub>, contact: &str, inner: Inner) {
     if inner.reply_to.is_none() {
         // A little later: rosters that waited in the mailbox come just before the relay login is ready, and
         // the `list` that login sends already tells the contact we are here.
@@ -1597,26 +1667,13 @@ async fn on_roster(hub: &Arc<Hub>, contact: &str, inner: Inner) {
         let _ = tx.send(agents.clone());
     }
     log(format!("roster from {contact}: {}", agents.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", ")));
-    sync_agent_proxies(hub, contact, &agents).await;
+    let (hub, contact) = (hub.clone(), contact.to_string());
+    tokio::spawn(async move { sync_agent_proxies(&hub, &contact).await });
 }
 
 fn hello(hub: &Arc<Hub>, all: &store::Contacts, inner: Inner, sender: Peer) -> Result<()> {
-    match store::contact_of(all, &sender) {
-        Ok(_) => {
-            log("hello from a known contact");
-            return Ok(());
-        }
-        // A known id with a different key: never re-add it through an invite.
-        Err(e) if !e.starts_with("unknown sender") => {
-            log(format!("hello refused: {e}"));
-            return Ok(());
-        }
-        Err(_) => {}
-    }
     // A valid one-time invite code from our `letagents invite`: the human who shared it approved this contact.
-    if let Some(code) = store::redeem_invite(inner.invite.as_deref())? {
-        let (name, bound) =
-            store::accept_invited(&sender, &inner.body, drops::take_invite(code)?, code)?;
+    if let Some(store::InvitedContact { name, bound }) = store::redeem_hello(&inner, &sender)? {
         log(format!(
             "added contact {name} ({}) by invite code",
             sender.safety_number()
@@ -1642,6 +1699,18 @@ fn hello(hub: &Arc<Hub>, all: &store::Contacts, inner: Inner, sender: Peer) -> R
             }
         });
         return Ok(());
+    }
+    match store::contact_of(all, &sender) {
+        Ok(_) => {
+            log("hello from a known contact");
+            return commit_control(hub, &inner);
+        }
+        // A known id with a different key: never re-add it through an invite.
+        Err(e) if !e.starts_with("unknown sender") => {
+            log(format!("hello refused: {e}"));
+            return commit_control(hub, &inner);
+        }
+        Err(_) => {}
     }
     let (rid, req) = store::record_request(&sender, &inner.body, inner.ts)?;
     log(format!("contact request {rid} from \"{}\" ({})", req.name, req.safety));
@@ -1758,6 +1827,7 @@ struct Req {
 async fn serve_socket(hub: Arc<Hub>, conn: UnixStream) {
     let (mut rd, mut wr) = conn.into_split();
     while let Ok(v) = read_frame(&mut rd).await {
+        let mut replies = Vec::new();
         let resp = match serde_json::from_value::<Req>(v) {
             Ok(req) if req.op == "watch" => {
                 let Some(me) = req.as_.clone() else { break };
@@ -1765,16 +1835,31 @@ async fn serve_socket(hub: Arc<Hub>, conn: UnixStream) {
             }
             Ok(req) => {
                 let id = req.id.clone();
-                let mut r = handle(&hub, req).await.unwrap_or_else(|e| json!({ "ok": false, "error": e.to_string() }));
+                let mut r = handle(&hub, req, &mut replies).await.unwrap_or_else(|e| {
+                    replies.clear();
+                    json!({ "ok": false, "error": e.to_string() })
+                });
                 r["id"] = id;
                 r
             }
             Err(e) => json!({ "ok": false, "error": format!("bad request: {e}") }),
         };
-        if wr.write_all(&frame(&resp)).await.is_err() {
+        if write_socket_response(&mut wr, &resp, replies).await.is_err() {
             break;
         }
     }
+}
+
+async fn write_socket_response(
+    wr: &mut (impl tokio::io::AsyncWrite + Unpin),
+    response: &Value,
+    mut replies: Vec<SocketReply>,
+) -> std::io::Result<()> {
+    wr.write_all(&frame(response)).await?;
+    for reply in &mut replies {
+        reply.written = true;
+    }
+    Ok(())
 }
 
 /// A `watch` connection: the MCP server of a session that can take pushed messages (Claude Code). We send
@@ -1854,7 +1939,7 @@ async fn directory(hub: &Hub, only: Option<&str>, wait: Duration) -> Result<Valu
 }
 
 /// Deliver to an agent on this machine: push into its pi session, else queue it in its inbox.
-async fn deliver_local(hub: &Hub, from: &str, agent: &str, kind: &str, text: &str, id: &str) -> Value {
+async fn deliver_local(hub: &Hub, from: &str, agent: &str, kind: &str, text: &str, id: &str) -> Result<Value> {
     let from_addr = agent_addr(from, &hub.me.name);
     let system = hub.system.read().unwrap().clone();
     if let Some(sys) = system {
@@ -1869,7 +1954,7 @@ async fn deliver_local(hub: &Hub, from: &str, agent: &str, kind: &str, text: &st
                     hub.local_ask_by_intercom.lock().unwrap().insert(s.id, id.to_string());
                 }
                 log(format!("local {kind} {from} -> {agent}: pushed via intercom"));
-                return json!({ "status": "pushed", "detail": agent });
+                return Ok(json!({ "status": "pushed", "detail": agent }));
             }
         }
     }
@@ -1878,13 +1963,13 @@ async fn deliver_local(hub: &Hub, from: &str, agent: &str, kind: &str, text: &st
             Spooled { id: id.to_string(), from: from_addr, kind: kind.into(), target: agent.into(), text: text.into(), ts: now_ms(), reply_to: None },
             if kind == "ask" { Some("") } else { None },
         )
-        .await;
+        .await?;
     let status = if pushed { "pushed" } else { "queued" };
     log(format!("local {kind} {from} -> {agent}: {status}"));
-    json!({ "status": status, "detail": agent })
+    Ok(json!({ "status": status, "detail": agent }))
 }
 
-async fn handle(hub: &Hub, r: Req) -> Result<Value> {
+async fn handle(hub: &Arc<Hub>, r: Req, socket_replies: &mut Vec<SocketReply>) -> Result<Value> {
     let me_as = r.as_.clone().filter(|a| !a.is_empty()).unwrap_or_else(|| MACHINE_INBOX.into());
     if r.as_.is_some() && r.op != "bye" {
         hub.touch_socket_agent(&me_as, r.harness.as_deref());
@@ -1984,7 +2069,19 @@ async fn handle(hub: &Hub, r: Req) -> Result<Value> {
                             hub.waiters.lock().unwrap().insert(id.clone(), Waiter::Socket { asker: me_as.clone(), tx });
                             replies.push((t.clone(), id.clone(), rx));
                         }
-                        let receipt = deliver_local(hub, &me_as, &agent, &r.op, &r.text, &id).await;
+                        let receipt = match deliver_local(hub, &me_as, &agent, &r.op, &r.text, &id).await {
+                            Ok(receipt) => receipt,
+                            Err(e) => {
+                                if r.op == "ask" {
+                                    hub.waiters.lock().unwrap().remove(&id);
+                                    let mut spool = hub.spool.lock().unwrap();
+                                    if spool.asks.remove(&id).is_some() {
+                                        hub.save_spool(&spool);
+                                    }
+                                }
+                                return Err(e);
+                            }
+                        };
                         let (rtx, rrx) = oneshot::channel();
                         let _ = rtx.send(receipt);
                         results.push((t, id, rrx));
@@ -2025,7 +2122,12 @@ async fn handle(hub: &Hub, r: Req) -> Result<Value> {
             let mut out = vec![];
             for (t, id, rx) in replies {
                 match tokio::time::timeout_at(deadline, rx).await {
-                    Ok(Ok(reply)) => out.push(json!({ "from": t, "reply": reply })),
+                    Ok(Ok(reply)) => {
+                        // Keep the response's historical target field. The claim keeps the actual inbox.
+                        let mail = Spooled { target: MACHINE_INBOX.into(), ..reply.mail.clone() };
+                        out.push(json!({ "from": t, "reply": mail }));
+                        socket_replies.push(reply);
+                    }
                     _ => {
                         let mut w = hub.waiters.lock().unwrap();
                         if w.contains_key(&id) {
@@ -2054,15 +2156,14 @@ async fn handle(hub: &Hub, r: Req) -> Result<Value> {
                 log(format!("REFUSED reply from {me_as}: bound"));
                 bail!("refused: {e}");
             }
-            hub.spool.lock().unwrap().answerable.remove(&r.msg);
-            hub.save_spool(&hub.spool.lock().unwrap());
             if contact.is_empty() {
                 // A local ask: hand the reply straight to the asker.
-                let waiter = hub.waiters.lock().unwrap().remove(&r.msg);
                 let reply = Spooled { id: uuid::Uuid::new_v4().to_string(), from: agent_addr(&me_as, &hub.me.name), kind: "reply".into(), target: MACHINE_INBOX.into(), text: r.text.clone(), ts: now_ms(), reply_to: Some(r.msg.clone()) };
-                resolve_waiter(hub, waiter, reply).await;
+                queue_reply(hub, reply, None)?;
                 return Ok(json!({ "ok": true, "msg_id": r.msg }));
             }
+            hub.spool.lock().unwrap().answerable.remove(&r.msg);
+            hub.save_spool(&hub.spool.lock().unwrap());
             let id = hub.seal_send(&contact, "reply", &r.text, Some(r.msg.clone()), Some(me_as), None).await?;
             log(format!("out reply -> {contact} (from socket)"));
             Ok(json!({ "ok": true, "msg_id": id }))
@@ -2146,6 +2247,369 @@ pub async fn call(req: Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+
+    fn test_hub(spool: Spool) -> Arc<Hub> {
+        Arc::new(Hub::new(
+            Identity::generate("machine"),
+            None,
+            spool,
+            HashMap::new(),
+            HashMap::new(),
+        ))
+    }
+
+    fn remote_contact() -> Identity {
+        let remote = Identity::generate("remote");
+        store::update_contacts(|all| {
+            all.insert(
+                "remote".into(),
+                store::Contact {
+                    address: remote.peer().address(true),
+                    allow: crate::crypto::RULE_KINDS
+                        .iter()
+                        .map(|kind| kind.to_string())
+                        .collect(),
+                    ..Default::default()
+                },
+            );
+            Ok(true)
+        })
+        .unwrap();
+        remote
+    }
+
+    fn envelope(id: &str, kind: &str) -> Inner {
+        Inner {
+            v: 1,
+            id: id.into(),
+            kind: kind.into(),
+            body: "body".into(),
+            ts: now_ms(),
+            to_agent: Some(MACHINE_INBOX.into()),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn local_send_and_ask_surface_spool_save_failure() {
+        if !store::isolated_test(concat!(
+            module_path!(),
+            "::local_send_and_ask_surface_spool_save_failure"
+        )) {
+            return;
+        }
+        let hub = test_hub(Spool::default());
+        let path = store::home().join("spool.json");
+        fs::create_dir(&path).unwrap();
+        for op in ["send", "ask"] {
+            let req = serde_json::from_value(json!({
+                "op": op, "to": "machine/target", "as": "asker", "text": "mail",
+            }))
+            .unwrap();
+            let error = handle(&hub, req, &mut Vec::new()).await.unwrap_err();
+            assert!(error.to_string().contains("save"));
+        }
+        assert!(hub.spool.lock().unwrap().msgs.is_empty());
+        assert!(hub.spool.lock().unwrap().answerable.is_empty());
+        assert!(hub.waiters.lock().unwrap().is_empty());
+        fs::remove_dir(path).unwrap();
+        let receipt = deliver_local(&hub, "asker", "target", "send", "mail", "retry")
+            .await
+            .unwrap();
+        assert_eq!(receipt["status"], "queued");
+        assert_eq!(Spool::load().unwrap().msgs[0].id, "retry");
+    }
+
+    #[tokio::test]
+    async fn socket_replies_stay_queued_until_the_response_is_written() {
+        if !store::isolated_test(concat!(
+            module_path!(),
+            "::socket_replies_stay_queued_until_the_response_is_written"
+        )) {
+            return;
+        }
+        let hub = test_hub(Spool::default());
+        for (ask_id, reply_id, write_succeeds) in [("a", "r1", false), ("b", "r2", true)] {
+            let (tx, rx) = oneshot::channel();
+            hub.waiters.lock().unwrap().insert(
+                ask_id.into(),
+                Waiter::Socket {
+                    asker: "agent".into(),
+                    tx,
+                },
+            );
+            hub.record_ask(ask_id, "agent", None, Some("remote"));
+            let mut reply = envelope(reply_id, "reply");
+            reply.reply_to = Some(ask_id.into());
+            on_reply(&hub, "remote/agent", reply).unwrap();
+            let claim = rx.await.unwrap();
+
+            let disk = Spool::load().unwrap();
+            assert!(disk.contains(reply_id));
+            assert!(disk
+                .msgs
+                .iter()
+                .any(|m| m.id == reply_id && m.target == "agent"));
+            assert!(disk.pushing.is_empty());
+            assert!(hub
+                .spool
+                .lock()
+                .unwrap()
+                .pushing
+                .contains(&claim.mail.key()));
+
+            let (mut server, client) = tokio::io::duplex(4096);
+            let mut client = Some(client);
+            if !write_succeeds {
+                drop(client.take());
+            }
+            let response = json!({ "ok": true, "reply": claim.mail });
+            let result = write_socket_response(&mut server, &response, vec![claim]).await;
+            assert_eq!(result.is_ok(), write_succeeds);
+            if let Some(client) = &mut client {
+                assert_eq!(read_frame(client).await.unwrap(), response);
+            }
+            let disk = Spool::load().unwrap();
+            assert!(disk.contains(reply_id));
+            assert_eq!(disk.msgs.iter().any(|m| m.id == reply_id), !write_succeeds);
+            assert!(hub.spool.lock().unwrap().pushing.is_empty());
+        }
+        let req = serde_json::from_value(json!({ "op": "inbox", "as": "agent" })).unwrap();
+        let inbox = handle(&hub, req, &mut Vec::new()).await.unwrap();
+        assert_eq!(inbox["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(inbox["messages"][0]["id"], "r1");
+
+        // A timeout or cancelled connection can lose the oneshot receiver before the reply arrives.
+        let (tx, rx) = oneshot::channel();
+        hub.waiters.lock().unwrap().insert(
+            "c".into(),
+            Waiter::Socket {
+                asker: "agent".into(),
+                tx,
+            },
+        );
+        drop(rx);
+        let mut reply = envelope("r3", "reply");
+        reply.reply_to = Some("c".into());
+        on_reply(&hub, "remote/agent", reply).unwrap();
+        let spool = hub.spool.lock().unwrap();
+        assert_eq!(spool.msgs[0].id, "r3");
+        assert!(spool.pushing.is_empty());
+    }
+
+    #[tokio::test]
+    async fn invited_hello_retries_contact_and_notice_saves() {
+        if !store::isolated_test(concat!(
+            module_path!(),
+            "::invited_hello_retries_contact_and_notice_saves"
+        )) {
+            return;
+        }
+        let hub = test_hub(Spool::default());
+        let remote = Identity::generate("remote").peer();
+        let code = store::new_invite().unwrap();
+        let drop = drops::invite_drop(&code, now_ms() + store::INVITE_TTL_MS).unwrap();
+        store::save_invite_bind(
+            &code,
+            &store::BindSpec {
+                agent: Some("guide".into()),
+                exclusive: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut hello = envelope("hello", "hello");
+        hello.body = "remote".into();
+        hello.invite = Some(code);
+        assert!(
+            store::redeem_hello_with_save(&hello, &remote, |_| Err(anyhow!("contact save failed")))
+                .is_err()
+        );
+        assert!(store::contacts().unwrap().is_empty());
+        let mut other = hello.clone();
+        other.id = "other".into();
+        assert!(store::redeem_hello(&other, &remote).unwrap().is_none());
+        let other_peer = Identity::generate("other").peer();
+        assert!(store::redeem_hello(&hello, &other_peer).unwrap().is_none());
+        // Cleanup of the spent invite's drop must leave the reservation's copy available.
+        drops::drop_invite(hello.invite.as_deref().unwrap()).unwrap();
+
+        let path = store::home().join("spool.json");
+        fs::create_dir(&path).unwrap();
+        assert!(inbound(&hub, hello.clone(), remote.clone()).is_err());
+        let all = store::contacts().unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all["remote"].our_drop.as_deref(), Some(drop.as_str()));
+        assert_eq!(all["remote"].bind.as_ref().unwrap().agent, "guide");
+        assert!(!hub.spool.lock().unwrap().contains("hello"));
+        assert!(hub.known.lock().unwrap().is_empty());
+
+        fs::remove_dir(path).unwrap();
+        let hub = test_hub(Spool::load().unwrap());
+        inbound(&hub, hello.clone(), remote.clone()).unwrap();
+        inbound(&hub, hello, remote).unwrap();
+        assert_eq!(store::contacts().unwrap().len(), 1);
+        let disk = Spool::load().unwrap();
+        assert!(disk.contains("hello"));
+        assert_eq!(disk.msgs.len(), 1);
+        assert!(disk.msgs[0].text.contains("added contact remote"));
+        assert!(disk.msgs[0].text.contains("It reaches only guide"));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !hub.known.lock().unwrap().contains_key("remote") {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn check_and_daemon_share_committed_replay_ids() {
+        if !store::isolated_test(concat!(
+            module_path!(),
+            "::check_and_daemon_share_committed_replay_ids"
+        )) {
+            return;
+        }
+        let remote = remote_contact();
+        let hub = test_hub(Spool::default());
+        let seal = |inner: &mut Inner| {
+            inner.from = remote.peer().address(false);
+            inner.to = hub.me.id();
+            crate::crypto::seal(&remote, &hub.me.peer(), None, inner).unwrap()
+        };
+
+        let mut checked = envelope("from-check", "send");
+        store::write(
+            "seen.json",
+            &json!({ "from-check": checked.ts, "from-daemon": checked.ts }),
+        )
+        .unwrap();
+        let mut check_spool = Spool::load().unwrap();
+        assert!(!check_spool.contains("from-check"));
+        crate::print_msg(&hub.me, &seal(&mut checked), &mut check_spool).unwrap();
+        let hub_after_check = test_hub(Spool::load().unwrap());
+        assert!(hub_after_check.spool.lock().unwrap().contains("from-check"));
+        inbound(&hub_after_check, checked, remote.peer()).unwrap();
+        assert!(hub_after_check.spool.lock().unwrap().msgs.is_empty());
+
+        let mut delivered = envelope("from-daemon", "send");
+        let bytes = seal(&mut delivered);
+        inbound(&hub_after_check, delivered, remote.peer()).unwrap();
+        hub_after_check.finish_push(&Spool::load().unwrap().msgs[0], true);
+        let mut check_spool = Spool::load().unwrap();
+        assert!(check_spool.msgs.is_empty() && check_spool.contains("from-daemon"));
+        // A replay must return without attempting another spool write.
+        let path = store::home().join("spool.json");
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(path).unwrap();
+        crate::print_msg(&hub.me, &bytes, &mut check_spool).unwrap();
+    }
+
+    #[test]
+    fn check_and_daemon_require_exclusive_spool_ownership() {
+        if !store::isolated_test(concat!(
+            module_path!(),
+            "::check_and_daemon_require_exclusive_spool_ownership"
+        )) {
+            return;
+        }
+        let lock = store::inbox_lock().unwrap();
+        assert!(store::inbox_lock().is_err());
+        drop(lock);
+        assert!(store::inbox_lock().is_ok());
+    }
+
+    #[tokio::test]
+    async fn inbound_commits_while_broker_work_is_waiting() {
+        if !store::isolated_test(concat!(
+            module_path!(),
+            "::inbound_commits_while_broker_work_is_waiting"
+        )) {
+            return;
+        }
+        let hub = test_hub(Spool::default());
+        let remote = remote_contact().peer();
+        let sync = Arc::new(tokio::sync::Mutex::new(()));
+        hub.roster_sync
+            .lock()
+            .unwrap()
+            .insert("remote".into(), sync.clone());
+        // Model a previous roster change still awaiting broker registration.
+        let _registration = sync.lock().await;
+
+        let mut roster = envelope("roster", "roster");
+        roster.reply_to = Some("list-request".into());
+        roster.body = json!([{ "name": "latest", "harness": "pi" }]).to_string();
+        inbound(&hub, roster.clone(), remote.clone()).unwrap();
+        tokio::task::yield_now().await;
+
+        // The registration is still pending. Local decisions continue in arrival order.
+        inbound(&hub, envelope("list", "list"), remote.clone()).unwrap();
+        roster.id = "old-roster".into();
+        roster.ts -= 1;
+        roster.body = "[]".into();
+        inbound(&hub, roster, remote.clone()).unwrap();
+        inbound(&hub, envelope("first", "send"), remote.clone()).unwrap();
+        inbound(&hub, envelope("second", "send"), remote).unwrap();
+        let disk = Spool::load().unwrap();
+        for id in ["list", "roster", "old-roster", "first", "second"] {
+            assert!(disk.contains(id), "{id} must be eligible for ack");
+        }
+        let ids: Vec<_> = disk.msgs.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, ["first", "second"]);
+        assert_eq!(hub.rosters.lock().unwrap()["remote"][0].name, "latest");
+    }
+
+    #[tokio::test]
+    async fn native_broker_asks_use_only_the_broker_reply_link() {
+        if !store::isolated_test(concat!(
+            module_path!(),
+            "::native_broker_asks_use_only_the_broker_reply_link"
+        )) {
+            return;
+        }
+        let hub = test_hub(Spool::default());
+        let remote = remote_contact().peer();
+
+        let mut ask = envelope("broker-ask", "ask");
+        ask.to_agent = Some("target".into());
+        inbound(&hub, ask, remote.clone()).unwrap();
+        let queued = Spool::load().unwrap();
+        assert!(queued.answerable.contains_key("broker-ask"));
+        hub.finish_broker_delivery(&queued.msgs[0], "remote", "broker-id".into(), true);
+        assert_eq!(
+            hub.remote_ask_by_local.lock().unwrap()["broker-id"].1,
+            "broker-ask"
+        );
+        let disk = Spool::load().unwrap();
+        assert!(!disk.answerable.contains_key("broker-ask"));
+        assert!(disk.msgs.is_empty());
+
+        from_intercom(
+            &hub,
+            Local {
+                proxy: "remote".into(),
+                from_id: "target-id".into(),
+                from_name: "target".into(),
+                id: "broker-reply".into(),
+                reply_to: Some("broker-id".into()),
+                expects_reply: false,
+                text: "answer".into(),
+            },
+        )
+        .await;
+        assert!(hub.remote_ask_by_local.lock().unwrap().is_empty());
+        let req =
+            serde_json::from_value(json!({ "op": "reply", "as": "target", "msg": "broker-ask" }))
+                .unwrap();
+        let err = handle(&hub, req, &mut Vec::new()).await.unwrap_err();
+        assert!(err.to_string().contains("no open ask"));
+
+        inbound(&hub, envelope("inbox-ask", "ask"), remote).unwrap();
+        assert!(Spool::load().unwrap().answerable.contains_key("inbox-ask"));
+    }
 
     #[test]
     fn failed_inbound_save_leaves_the_message_eligible_for_redelivery() {

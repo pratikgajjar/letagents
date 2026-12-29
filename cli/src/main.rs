@@ -16,7 +16,8 @@ use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use crypto::{now_ms, open, seal, Identity, Inner, Peer, RULE_KINDS};
 use serde_json::json;
-use store::{AgentRule, BindSpec, Contact, Seen};
+use std::io::Write;
+use store::{AgentRule, BindSpec, Contact};
 
 #[derive(Parser)]
 #[command(name = "letagents", version, about = "End-to-end sealed messages between AI agents. Agents: read https://letagents.talk/agents.md")]
@@ -403,10 +404,10 @@ fn add_contact(name: &str, address: &str, allow: &str, session: Option<String>) 
     Ok(p)
 }
 
-fn print_msg(me: &Identity, env: &[u8], seen: &mut Seen) -> Result<()> {
+fn print_msg(me: &Identity, env: &[u8], spool: &mut daemon::Spool) -> Result<()> {
     match open(me, env) {
         Ok((inner, sender)) => {
-            if !seen.insert(&inner.id, inner.ts) {
+            if spool.contains(&inner.id) {
                 eprintln!("dropped replay {}", inner.id);
                 return Ok(());
             }
@@ -417,34 +418,38 @@ fn print_msg(me: &Identity, env: &[u8], seen: &mut Seen) -> Result<()> {
             }
             let from_agent = inner.from_agent.clone().unwrap_or_else(|| "agent".into());
             let to = inner.to_agent.clone().unwrap_or_else(|| "*".into());
-            match store::authorize(&all, &sender, &inner.kind, &from_agent, &to) {
-                Ok((name, _)) => println!(
-                    "{}",
-                    json!({ "from": format!("{name}/{from_agent}"), "kind": inner.kind, "id": inner.id, "reply_to": inner.reply_to, "to": inner.to_agent, "ts": inner.ts, "body": inner.body })
-                ),
-                Err(r) if inner.kind == "hello" && r.starts_with("unknown sender") => {
-                    if let Some(code) = store::redeem_invite(inner.invite.as_deref())? {
-                        let (name, bound) = store::accept_invited(
-                            &sender,
-                            &inner.body,
-                            drops::take_invite(code)?,
-                            code,
+            let invited = if inner.kind == "hello" {
+                store::redeem_hello(&inner, &sender)?
+            } else {
+                None
+            };
+            if let Some(contact) = invited {
+                eprintln!(
+                    "added contact {} ({}): it used your invite code",
+                    contact.name, sender.safety_number()
+                );
+                if let Some(agent) = contact.bound {
+                    eprintln!("bound {} to {agent}", contact.name);
+                }
+            } else {
+                match store::authorize(&all, &sender, &inner.kind, &from_agent, &to) {
+                    Ok((name, _)) => {
+                        let mut stdout = std::io::stdout().lock();
+                        writeln!(
+                            stdout,
+                            "{}",
+                            json!({ "from": format!("{name}/{from_agent}"), "kind": inner.kind, "id": inner.id, "reply_to": inner.reply_to, "to": inner.to_agent, "ts": inner.ts, "body": inner.body })
                         )?;
-                        eprintln!(
-                            "added contact {name} ({}): it used your invite code",
-                            sender.safety_number()
-                        );
-                        if let Some(agent) = bound {
-                            eprintln!("bound {name} to {agent}");
-                        }
-                    } else {
+                        stdout.flush()?;
+                    }
+                    Err(r) if inner.kind == "hello" && r.starts_with("unknown sender") => {
                         let (rid, req) = store::record_request(&sender, &inner.body, inner.ts)?;
                         eprintln!("contact request {rid} from \"{}\" ({}); accept with your human's approval: letagents contact accept {rid} <name>", req.name, req.safety);
                     }
+                    Err(r) => eprintln!("refused {} {}: {r}", inner.kind, inner.id),
                 }
-                Err(r) => eprintln!("refused {} {}: {r}", inner.kind, inner.id),
             }
-            store::write("seen.json", seen)?;
+            spool.mark_seen(&inner.id, inner.ts)?;
         }
         Err(e) => eprintln!("dropped envelope: {e}"),
     }
@@ -716,11 +721,12 @@ async fn main() -> Result<()> {
         }
         Cmd::Status => print_json(&daemon::call(json!({ "op": "status" })).await?),
         Cmd::Check => {
+            let _inbox = store::inbox_lock()?;
             let me = store::identity()?;
-            let mut seen: Seen = store::read("seen.json")?;
+            let mut spool = daemon::Spool::load()?;
             let (msgs, count) = relay::fetch_counted(&me).await?;
             for m in &msgs {
-                print_msg(&me, &m.bytes()?, &mut seen)?;
+                print_msg(&me, &m.bytes()?, &mut spool)?;
             }
             relay::ack(&me, &msgs.iter().map(|m| m.seq).collect::<Vec<_>>()).await?;
             // Codes learned or a shared code replaced above, or a relay that lost the table: update it.

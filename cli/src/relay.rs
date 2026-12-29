@@ -470,6 +470,22 @@ where
     }
 }
 
+async fn accept_batch<F, Fut>(messages: Vec<Stored>, on_msg: &mut F) -> Vec<i64>
+where
+    F: FnMut(Vec<u8>) -> Fut,
+    Fut: std::future::Future<Output = Result<()>>,
+{
+    let mut seqs = Vec::new();
+    for message in messages {
+        if !accept_envelope(B64.decode(&message.ct), on_msg).await {
+            // As on WSS, retry the failed envelope before accepting later mail.
+            break;
+        }
+        seqs.push(message.seq);
+    }
+    seqs
+}
+
 /// One HTTPS fetch + ack. Some(true) when mail came, None when the relay was not reached.
 async fn poll_once<F, Fut>(me: &Identity, on_msg: &mut F) -> Option<bool>
 where
@@ -479,12 +495,7 @@ where
     match fetch_counted(me).await {
         Ok((messages, drops)) => {
             check_drops(drops);
-            let mut seqs = Vec::new();
-            for message in messages {
-                if accept_envelope(B64.decode(&message.ct), on_msg).await {
-                    seqs.push(message.seq);
-                }
-            }
+            let seqs = accept_batch(messages, on_msg).await;
             if let Err(e) = ack(me, &seqs).await {
                 eprintln!("inbox: https ack failed: {e}");
             }
@@ -512,6 +523,19 @@ mod tests {
             })
             .await
         );
+    }
+
+    #[tokio::test]
+    async fn polling_acks_only_the_prefix_before_a_failed_save() {
+        let mail = (1..=3).map(|seq| Stored { seq, ct: B64.encode([seq as u8]) }).collect();
+        let mut accept = |bytes: Vec<u8>| async move {
+            match bytes[0] {
+                1 => Ok(()),
+                2 => Err(anyhow::anyhow!("disk full")),
+                _ => panic!("later mail must wait for the failed envelope"),
+            }
+        };
+        assert_eq!(accept_batch(mail, &mut accept).await, [1]);
     }
 
     use std::sync::Mutex;
