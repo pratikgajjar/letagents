@@ -13,6 +13,7 @@ web, root = here.parent, here.parent.parent
 sys.dont_write_bytecode = True  # no __pycache__ in web/src
 sys.path.insert(0, str(here))
 import md  # noqa: E402
+import protocol_diagrams  # noqa: E402
 
 md.selftest()
 
@@ -41,7 +42,9 @@ def fill(template, values):
 
 doc = (here / "doc.html").read_text()
 for k, (path, src, eyebrow, title, desc) in enumerate(DOCS):
-    front, h1, body, toc = md.render((root / src).read_text())
+    protocol = path == "/protocol.md"
+    diagrams = protocol_diagrams.figures() if protocol else None
+    front, h1, body, toc = md.render((root / src).read_text(), after_heading=diagrams)
     desc = desc or front.get("description", "")
     items = "".join(f'<li class="l{lv}"><a href="#{hid}">{text}</a></li>' for lv, hid, text in toc)
     front_html = ""
@@ -60,6 +63,7 @@ for k, (path, src, eyebrow, title, desc) in enumerate(DOCS):
         "TITLE": md.attr(title), "DESC": md.attr(desc), "PATH": path, "FILE": md.esc(path[1:]), "SRC": src,
         "EYEBROW": md.esc(eyebrow), "H1": md.inline(h1), "FRONT": front_html, "MARK": g["mark"], "NAV": nav,
         "TOC": items, "TOCM": items, "BODY": body, "NEXT": nxt,
+        "DIAGRAMSTYLE": (here / "protocol-diagrams.css").read_text() if protocol else "",
     })
     (web / f"{path[1:-3]}.html").write_text(out)
 

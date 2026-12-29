@@ -116,8 +116,10 @@ def code_block(text, lang=""):
     return f'<div class="code"><pre tabindex="0"><code{cls}>{body}</code></pre></div>'
 
 
-def render(src):
+def render(src, *, after_heading=None):
     """Returns (front matter dict, first h1 as markdown, body html without that h1, toc list of (level, id, text html))."""
+    # Optional trusted HTML supplied by the page builder, keyed by heading ID.
+    inserts = dict(after_heading or {})
     lines = src.replace("\r\n", "\n").split("\n")
     front = {}
     if lines and lines[0] == "---":
@@ -142,6 +144,8 @@ def render(src):
             else:
                 hid = slug(text, seen)
                 out.append(f'<h{level} id="{hid}">{inline(text)}<a class="anchor" href="#{hid}" aria-label="Link to this section">#</a></h{level}>')
+                if hid in inserts:
+                    out.append(inserts.pop(hid))
                 if level in (2, 3):
                     toc.append((level, hid, inline(text)))
             i += 1
@@ -223,6 +227,8 @@ def render(src):
             para.append(lines[i].strip())
             i += 1
         out.append(f"<p>{chr(10).join(inline(t) for t in para)}</p>")
+    if inserts:
+        raise ValueError(f"No heading for HTML insertion: {', '.join(inserts)}")
     return front, title, "\n".join(out), toc
 
 
