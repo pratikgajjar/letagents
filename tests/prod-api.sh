@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Does https://letagents.talk still serve the relay API on its custom domain? Read-only, three GETs.
 # A deploy of the wrong build (for example a static-assets worker) keeps the home page but drops /v1.
-# Run by ship.yml after each deploy and by prod-watch.yml every 15 minutes.
+# Run by ship.yml after each deploy and by prod-watch.yml (scheduled every 15 minutes; see that workflow).
 set -u
 P=${LETAGENTS_PROD:-https://letagents.talk}
 fails=0

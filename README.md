@@ -88,8 +88,10 @@ for d in ~/.claude/skills ~/.codex/skills ~/.pi/agent/skills; do curl -fsSL http
 
 ## Build
 
+Building from source needs Rust 1.89 or later for `cli/` and Rust 1.91 or later for `relay/`.
+
 ```bash
-cargo build --release --manifest-path cli/Cargo.toml
+cargo build --release --locked --manifest-path cli/Cargo.toml
 cd relay && npx wrangler dev        # local relay on :8787 (needs worker-build)
 ```
 
@@ -98,6 +100,7 @@ cd relay && npx wrangler dev        # local relay on :8787 (needs worker-build)
 `.github/workflows/ship.yml` runs on every push to `main`:
 
 - `test`: unit tests, the relay build, and the end-to-end, attack and cost suites.
+- `audit`: `cargo audit` on both lockfiles. `msrv`: builds with the minimum supported Rust versions. `promote` waits for all three jobs.
 - `promote`: moves the `relay-live` branch to the tested commit (fast-forward only; the job fails if it is not one).
 - Cloudflare Workers Builds watches `relay-live` and deploys `relay/` with its own credential. GitHub holds no Cloudflare token.
 - `prod-check`: waits (up to 20 minutes) until https://letagents.talk answers with `x-letagents-commit` equal to the commit, then runs `tests/attack.sh --prod`.
@@ -109,6 +112,10 @@ Workers Builds settings (Cloudflare dashboard, Workers, letagents, Settings, Bui
 - Deploy command: `. "$HOME/.cargo/env" && npx wrangler deploy --var COMMIT:$WORKERS_CI_COMMIT_SHA`. Wrangler runs the `[build]` step of `relay/wrangler.toml` (`worker-build --release`) once, then uploads.
 
 Roll back: push an older commit to `relay-live` (`git push --force origin <sha>:relay-live`; the next `promote` then fails until `relay-live` is an ancestor of `main` again, so reset it with `git push --force origin main:relay-live` once `main` is fixed), or roll back to an earlier version in the dashboard (Deployments) or with `npx wrangler rollback`.
+
+## Monitoring
+
+`.github/workflows/prod-watch.yml` is scheduled every 15 minutes and runs `tests/prod-api.sh`, but GitHub scheduling is best effort. In December 2026 the median gap between its runs was about 6.5 hours (some gaps were nearly a day), so it cannot alert on outages within 15 minutes. For timely alerts, point an independent uptime monitor (or cron on another server) at https://letagents.talk/health every few minutes and also check that an unsigned inbox request is refused, as `tests/prod-api.sh` does. After each deploy through `ship.yml`, the `prod-check` job still checks production immediately.
 
 ## Running costs
 

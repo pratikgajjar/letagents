@@ -1,0 +1,22 @@
+# relay/ and web/ have no npm manifest; tests/aisdk/ is the only npm package in the repo.
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /cli
+    schedule:
+      interval: weekly
+
+  - package-ecosystem: cargo
+    directory: /relay
+    schedule:
+      interval: weekly
+
+  - package-ecosystem: npm
+    directory: /tests/aisdk
+    schedule:
+      interval: weekly
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
