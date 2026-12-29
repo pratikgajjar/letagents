@@ -1,11 +1,9 @@
 //! letagents: end-to-end sealed messages between AI agents across devices. The relay stays clueless.
 
 mod codex;
-mod crypto;
 mod daemon;
 mod drops;
 mod events;
-mod pq;
 mod intercom;
 mod mcp;
 mod relay;
@@ -14,13 +12,17 @@ mod store;
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
-use crypto::{now_ms, open, seal, Identity, Inner, Peer, RULE_KINDS};
+use letagents_core::{now_ms, open, seal, Identity, Inner, PeerKey, RULE_KINDS};
 use serde_json::json;
 use std::io::Write;
 use store::{AgentRule, BindSpec, Contact};
 
 #[derive(Parser)]
-#[command(name = "letagents", version, about = "End-to-end sealed messages between AI agents. Agents: read https://letagents.talk/agents.md")]
+#[command(
+    name = "letagents",
+    version,
+    about = "End-to-end sealed messages between AI agents. Agents: read https://letagents.talk/agents.md"
+)]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -184,11 +186,15 @@ enum ContactCmd {
         note: Option<String>,
     },
     /// Undo `bind`: the contact may reach every agent again (its allow list applies)
-    Unbind { contact: String },
+    Unbind {
+        contact: String,
+    },
     Ls,
     /// Remove a contact and revoke its drop code at the relay (its sends are refused)
     #[command(alias = "remove")]
-    Rm { name: String },
+    Rm {
+        name: String,
+    },
 }
 
 /// `--agent`, `--exclusive`, `--note` wherever a contact is added.
@@ -207,7 +213,11 @@ struct BindArgs {
 
 impl BindArgs {
     fn spec(self) -> BindSpec {
-        BindSpec { agent: self.agent, exclusive: self.exclusive, note: self.note }
+        BindSpec {
+            agent: self.agent,
+            exclusive: self.exclusive,
+            note: self.note,
+        }
     }
 }
 
@@ -247,15 +257,23 @@ enum RuleCmd {
     },
     Ls,
     /// Remove rule number N (from `rule ls`). Rules are checked in order; the first match decides.
-    Rm { contact: String, n: usize },
+    Rm {
+        contact: String,
+        n: usize,
+    },
 }
 
 #[derive(Subcommand)]
 enum GroupCmd {
     /// Create or replace a group: members are <machine>/<agent> or <machine>
-    Set { name: String, members: Vec<String> },
+    Set {
+        name: String,
+        members: Vec<String>,
+    },
     Ls,
-    Rm { name: String },
+    Rm {
+        name: String,
+    },
 }
 
 /// Seal `body` for `contact` and deliver it. Returns the message id.
@@ -268,57 +286,49 @@ pub async fn compose_and_send(
     from_agent: Option<String>,
     to_agent: Option<String>,
 ) -> Result<String> {
-    let c = store::contacts()?
-        .get(contact)
-        .cloned()
-        .with_context(|| format!("no contact {contact}"))?;
-    let to = Peer::parse(&c.address)?;
-    let mut inner = Inner {
-        v: 1,
-        from: me.peer().address(false),
-        to: to.id(),
-        ts: now_ms(),
-        id: uuid::Uuid::new_v4().to_string(),
+    let inner = Inner {
         kind: kind.into(),
+        body: body.into(),
         reply_to,
         from_agent,
         to_agent,
-        body: body.into(),
         ..Default::default()
     };
-    drops::stamp(&mut inner, &c)?;
-    pq::stamp(me, &mut inner, &c);
-    relay::deliver(&to, seal(me, &to, c.kem.as_deref(), &inner)?).await?;
-    Ok(inner.id)
+    Ok(send_message(me, contact, inner).await?.0.id)
 }
 
-/// Send a hello to `contact`: our full address with the drop code we give it (the shared code if the relay
-/// could not be updated), and the invite code we got with its address, if any.
-async fn send_hello(me: &Identity, contact: &str) -> Result<(Peer, Contact)> {
+/// Send a hello with our full address and the invite code we got with the recipient's address.
+async fn send_hello(me: &Identity, contact: &str) -> Result<(Inner, PeerKey)> {
     drops::issue_missing()?;
     if let Err(e) = drops::sync(false).await {
         eprintln!("warning: could not update drop codes at the relay ({e}); the hello carries the shared code");
     }
-    let c = store::contacts()?
-        .get(contact)
-        .cloned()
-        .with_context(|| format!("no contact {contact}"))?;
-    let to = Peer::parse(&c.address)?;
-    let mut inner = Inner {
-        v: 1,
-        from: drops::hello_from(&store::identity()?, &c)?,
-        to: to.id(),
-        ts: now_ms(),
-        id: uuid::Uuid::new_v4().to_string(),
+    let inner = Inner {
         kind: "hello".into(),
-        invite: c.invite.clone(),
         body: me.name.clone(),
         ..Default::default()
     };
-    drops::stamp(&mut inner, &c)?;
-    pq::stamp(me, &mut inner, &c);
-    relay::deliver(&to, seal(me, &to, c.kem.as_deref(), &inner)?).await?;
-    Ok((to, c))
+    send_message(me, contact, inner).await
+}
+
+async fn send_message(me: &Identity, contact: &str, mut inner: Inner) -> Result<(Inner, PeerKey)> {
+    let mut c = store::contacts()?
+        .remove(contact)
+        .with_context(|| format!("no contact {contact}"))?;
+    let to = PeerKey::parse(&c.address)?;
+    inner.to = to.mailbox_id();
+    inner.ts = now_ms();
+    inner.id = letagents_core::random_uuid();
+    inner.from = if inner.kind == "hello" {
+        let from = drops::hello_from(&store::identity()?, &c)?;
+        inner.invite = c.invite.take();
+        from
+    } else {
+        me.peer().address(false)
+    };
+    drops::stamp(&mut inner, &c, &to)?;
+    relay::deliver(&to, seal(me, &to, &inner)?).await?;
+    Ok((inner, to))
 }
 
 /// Remove a contact, revoke its drop code at the relay, and replace the shared code when no one needs it.
@@ -336,7 +346,7 @@ async fn remove_contact(name: &str) -> Result<()> {
     }
     if !waiting.is_empty() {
         println!(
-            "note: your shared code (in `letagents whoami`) stays valid until these contacts write with their own codes (letagents 0.5.3 or later): {}",
+            "note: your shared code (in `letagents whoami`) stays valid until these contacts write with their own codes: {}",
             waiting.join(", ")
         );
     }
@@ -345,22 +355,26 @@ async fn remove_contact(name: &str) -> Result<()> {
 }
 
 fn parse_allow(s: &str) -> Result<Vec<String>> {
-    let v: Vec<String> = s.split(',').map(|k| k.trim().to_string()).filter(|k| !k.is_empty()).collect();
+    let v: Vec<String> = s
+        .split(',')
+        .map(|k| k.trim().to_string())
+        .filter(|k| !k.is_empty())
+        .collect();
     if let Some(bad) = v.iter().find(|k| !RULE_KINDS.contains(&k.as_str())) {
         bail!("allow takes {} (got {bad})", RULE_KINDS.join(","));
     }
     Ok(v)
 }
 
-fn add_contact(name: &str, address: &str, allow: &str, session: Option<String>) -> Result<Peer> {
+fn add_contact(name: &str, address: &str, allow: &str, session: Option<String>) -> Result<PeerKey> {
     if name.contains('@') || name.contains('/') {
         bail!("contact names cannot contain @ or /");
     }
-    let (address, invite) = store::split_invite(address);
-    let p = Peer::parse(&address)?;
-    if p.drop.is_none() {
-        bail!("this address has no drop secret (4th part); ask for the full address");
+    let (p, invite) = PeerKey::parse_invite(address)?;
+    if p.drop_code().is_none() {
+        bail!("this address has no drop secret; ask for the full address");
     }
+    let address = p.address(true);
     store::update_contacts(|all| {
         let rules = all.get(name).map(|c| c.rules.clone()).unwrap_or_default();
         let (bind, note) = all
@@ -368,19 +382,12 @@ fn add_contact(name: &str, address: &str, allow: &str, session: Option<String>) 
             .map(|c| (c.bind.clone(), c.note.clone()))
             .unwrap_or_default();
         // The same machine again keeps the drop code we gave it; a different one gets a new code later.
-        // So does the ML-KEM key it sent us, and its confirmation of ours (pq.rs).
         let same = all
             .get(name)
-            .filter(|c| Peer::parse(&c.address).is_ok_and(|o| o.same_keys(&p)))
+            .filter(|c| PeerKey::parse(&c.address).is_ok_and(|o| o.same_keys(&p)))
             .cloned()
             .unwrap_or_default();
-        let (our_drop, our_drop_ok, kem, kem_ok, kem_ts) = (
-            same.our_drop,
-            same.our_drop_ok,
-            same.kem,
-            same.kem_ok,
-            same.kem_ts,
-        );
+        let (our_drop, our_drop_ok) = (same.our_drop, same.our_drop_ok);
         all.insert(
             name.into(),
             Contact {
@@ -392,9 +399,6 @@ fn add_contact(name: &str, address: &str, allow: &str, session: Option<String>) 
                 invite,
                 our_drop,
                 our_drop_ok,
-                kem,
-                kem_ok,
-                kem_ts,
                 bind,
                 note,
             },
@@ -414,7 +418,6 @@ fn print_msg(me: &Identity, env: &[u8], spool: &mut daemon::Spool) -> Result<()>
             let all = store::contacts()?;
             if store::contact_of(&all, &sender).is_ok() {
                 drops::learn(&sender, &inner)?;
-                pq::learn(&sender, &inner)?;
             }
             let from_agent = inner.from_agent.clone().unwrap_or_else(|| "agent".into());
             let to = inner.to_agent.clone().unwrap_or_else(|| "*".into());
@@ -426,7 +429,8 @@ fn print_msg(me: &Identity, env: &[u8], spool: &mut daemon::Spool) -> Result<()>
             if let Some(contact) = invited {
                 eprintln!(
                     "added contact {} ({}): it used your invite code",
-                    contact.name, sender.safety_number()
+                    contact.name,
+                    sender.safety_number()
                 );
                 if let Some(agent) = contact.bound {
                     eprintln!("bound {} to {agent}", contact.name);
@@ -469,7 +473,11 @@ async fn main() -> Result<()> {
             whoami()
         }
         Cmd::Whoami => whoami(),
-        Cmd::Invite { me, no_service, bind } => {
+        Cmd::Invite {
+            me,
+            no_service,
+            bind,
+        } => {
             let spec = bind.spec();
             if let Some(a) = &spec.agent {
                 // Check the name now, not when the invite is used.
@@ -482,19 +490,28 @@ async fn main() -> Result<()> {
             if !spec.is_empty() {
                 store::save_invite_bind(&code, &spec)?;
                 if let Some(a) = &spec.agent {
-                    eprintln!("whoever uses this invite is bound to {a}{}", if spec.exclusive { " (exclusive)" } else { "" });
+                    eprintln!(
+                        "whoever uses this invite is bound to {a}{}",
+                        if spec.exclusive { " (exclusive)" } else { "" }
+                    );
                 }
             }
-            let a = format!("{}.{code}", invite_address(&me, &code).await?);
+            let a = invite_address(&me, &code).await?;
             println!(
-                "letagents invite from \"{n}\" (one use, valid 7 days; give it only to the agent you want)\naddress: {a}\nsafety number: {}\n\nOn the other machine, paste one line:\n  curl -fsSL https://letagents.talk/install.sh | sh -s -- join {n} {a}\nNo install (Node 20+):\n  curl -fsSL https://letagents.talk/la.mjs | node - join {n} {a}",
+                "letagents invite from \"{n}\" (one use, valid 7 days; give it only to the agent you want)\naddress: {a}\nsafety number: {}\n\nOn the other machine, paste one line:\n  curl -fsSL https://letagents.talk/install.sh | sh -s -- join {n} {a}",
                 me.peer().safety_number(),
                 n = me.name
             );
             Ok(())
         }
-        Cmd::Join { name, invite, me, no_service, bind } => {
-            if store::split_invite(&invite).1.is_none() {
+        Cmd::Join {
+            name,
+            invite,
+            me,
+            no_service,
+            bind,
+        } => {
+            if PeerKey::parse_invite(&invite)?.1.is_none() {
                 bail!("this is an address without an invite code; ask for a new invite (letagents invite), or use: letagents contact add {name} <address>");
             }
             let me = ensure_identity(me).await?;
@@ -504,7 +521,7 @@ async fn main() -> Result<()> {
                 store::update_contacts(|all| Ok(all.remove(&name).is_some()))?;
                 return Err(e);
             }
-            let (p, _) = send_hello(&me, &name).await?;
+            let (_, p) = send_hello(&me, &name).await?;
             ensure_daemon(no_service).await;
             connect_harnesses(no_service);
             println!(
@@ -515,7 +532,13 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Cmd::Contact { cmd } => match cmd {
-            ContactCmd::Add { name, address, allow, session, bind } => {
+            ContactCmd::Add {
+                name,
+                address,
+                allow,
+                session,
+                bind,
+            } => {
                 let p = add_contact(&name, &address, &allow, session)?;
                 bind_contact(&name, &bind.spec())?;
                 let _ = daemon::call(json!({ "op": "reload" })).await;
@@ -545,19 +568,47 @@ async fn main() -> Result<()> {
             }
             ContactCmd::Ls => {
                 for (n, c) in store::contacts()? {
-                    let p = Peer::parse(&c.address)?;
-                    let bound = c.bind.map(|b| format!("  bound={}{}", b.agent, if b.exclusive { " (exclusive)" } else { "" })).unwrap_or_default();
+                    let p = PeerKey::parse(&c.address)?;
+                    let bound = c
+                        .bind
+                        .map(|b| {
+                            format!(
+                                "  bound={}{}",
+                                b.agent,
+                                if b.exclusive { " (exclusive)" } else { "" }
+                            )
+                        })
+                        .unwrap_or_default();
                     let note = c.note.map(|t| format!("  note: {t}")).unwrap_or_default();
-                    // pq: we have its ML-KEM key, so what we send it is sealed LA2 (PROTOCOL.md, Post-quantum keys).
-                    let pq = if c.kem.is_some() { "  pq" } else { "" };
-                    println!("{n:<16} {}  allow={}  rules={}{pq}{bound}{note}", p.safety_number(), c.allow.join(","), c.rules.len());
+                    println!(
+                        "{n:<16} {}  allow={}  rules={}{bound}{note}",
+                        p.safety_number(),
+                        c.allow.join(","),
+                        c.rules.len()
+                    );
                 }
                 Ok(())
             }
-            ContactCmd::Bind { contact, agent, exclusive, note } => {
-                let spec = BindSpec { agent: Some(agent), exclusive, note };
+            ContactCmd::Bind {
+                contact,
+                agent,
+                exclusive,
+                note,
+            } => {
+                let spec = BindSpec {
+                    agent: Some(agent),
+                    exclusive,
+                    note,
+                };
                 store::apply_bind(&contact, &spec)?;
-                println!("{}", bind_summary(&contact, spec.agent.as_deref().unwrap_or_default(), exclusive));
+                println!(
+                    "{}",
+                    bind_summary(
+                        &contact,
+                        spec.agent.as_deref().unwrap_or_default(),
+                        exclusive
+                    )
+                );
                 println!("rules apply at once (other rules of {contact} were replaced)");
                 Ok(())
             }
@@ -570,7 +621,12 @@ async fn main() -> Result<()> {
         },
         Cmd::Rule { cmd } => {
             match cmd {
-                RuleCmd::Add { contact, from, to, allow } => {
+                RuleCmd::Add {
+                    contact,
+                    from,
+                    to,
+                    allow,
+                } => {
                     store::update_contacts(|all| {
                         let c = all
                             .get_mut(&contact)
@@ -590,10 +646,18 @@ async fn main() -> Result<()> {
                 RuleCmd::Ls => {
                     for (n, c) in &store::contacts()? {
                         if c.rules.is_empty() {
-                            println!("{n}: no rules (contact allow list applies to all agents: {})", c.allow.join(","));
+                            println!(
+                                "{n}: no rules (contact allow list applies to all agents: {})",
+                                c.allow.join(",")
+                            );
                         }
                         for (i, r) in c.rules.iter().enumerate() {
-                            println!("{n} #{i}: {n}/{} -> {} may {}", r.from, r.to, r.allow.join(","));
+                            println!(
+                                "{n} #{i}: {n}/{} -> {} may {}",
+                                r.from,
+                                r.to,
+                                r.allow.join(",")
+                            );
                         }
                     }
                 }
@@ -617,6 +681,7 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Cmd::Group { cmd } => {
+            let _guard = store::state_lock()?;
             let mut g = store::groups()?;
             match cmd {
                 GroupCmd::Set { name, members } => {
@@ -649,26 +714,44 @@ async fn main() -> Result<()> {
         }
         Cmd::Hello { contact } => {
             let me = store::identity()?;
-            let (_, c) = send_hello(&me, &contact).await?;
-            if c.invite.is_some() {
+            let (inner, _) = send_hello(&me, &contact).await?;
+            if inner.invite.is_some() {
                 println!("hello sent to {contact} with its invite code; it adds you at once if the code is unused and less than 7 days old");
             } else {
                 println!("hello sent to {contact}; they must accept it before your messages reach their agents");
             }
             Ok(())
         }
-        Cmd::List { contact, json: as_json } => {
+        Cmd::List {
+            contact,
+            json: as_json,
+        } => {
             let v = daemon::call(json!({ "op": "list", "contact": contact })).await?;
             if as_json {
                 return print_json(&v);
             }
-            println!("on this machine ({}):", v["me"].as_str().unwrap_or_default());
+            println!(
+                "on this machine ({}):",
+                v["me"].as_str().unwrap_or_default()
+            );
             for a in v["local"].as_array().cloned().unwrap_or_default() {
-                println!("  {:<32} {:<12} {:<10} {}", a["name"].as_str().unwrap_or_default(), a["harness"].as_str().unwrap_or_default(), a["status"].as_str().unwrap_or_default(), a["where"].as_str().unwrap_or_default());
+                println!(
+                    "  {:<32} {:<12} {:<10} {}",
+                    a["name"].as_str().unwrap_or_default(),
+                    a["harness"].as_str().unwrap_or_default(),
+                    a["status"].as_str().unwrap_or_default(),
+                    a["where"].as_str().unwrap_or_default()
+                );
             }
             println!("reachable:");
             for a in v["remote"].as_array().cloned().unwrap_or_default() {
-                println!("  {:<32} {:<12} {:<10} {}", a["address"].as_str().unwrap_or_default(), a["harness"].as_str().unwrap_or_default(), a["status"].as_str().unwrap_or_default(), a["where"].as_str().unwrap_or_default());
+                println!(
+                    "  {:<32} {:<12} {:<10} {}",
+                    a["address"].as_str().unwrap_or_default(),
+                    a["harness"].as_str().unwrap_or_default(),
+                    a["status"].as_str().unwrap_or_default(),
+                    a["where"].as_str().unwrap_or_default()
+                );
             }
             for g in v["groups"].as_array().cloned().unwrap_or_default() {
                 println!("  {}", g.as_str().unwrap_or_default());
@@ -678,11 +761,21 @@ async fn main() -> Result<()> {
         Cmd::Send { to, text, as_ } => {
             let v = daemon::call(json!({ "op": "send", "to": to, "text": text, "as": as_.or_else(mcp::session_name) })).await?;
             for s in v["sent"].as_array().cloned().unwrap_or_default() {
-                println!("{} -> {} {}", s["to"].as_str().unwrap_or_default(), s["receipt"]["status"].as_str().unwrap_or_default(), s["receipt"]["detail"].as_str().unwrap_or_default());
+                println!(
+                    "{} -> {} {}",
+                    s["to"].as_str().unwrap_or_default(),
+                    s["receipt"]["status"].as_str().unwrap_or_default(),
+                    s["receipt"]["detail"].as_str().unwrap_or_default()
+                );
             }
             Ok(())
         }
-        Cmd::Ask { to, text, as_, timeout } => {
+        Cmd::Ask {
+            to,
+            text,
+            as_,
+            timeout,
+        } => {
             let v = daemon::call(json!({ "op": "ask", "to": to, "text": text, "as": as_.or_else(mcp::session_name), "timeout_ms": timeout * 1000 })).await?;
             let replies = v["replies"].as_array().cloned().unwrap_or_default();
             let mut missing = false;
@@ -692,7 +785,10 @@ async fn main() -> Result<()> {
                     Some(t) => println!("[{}] {t}", r["from"].as_str().unwrap_or_default()),
                     None => {
                         missing = true;
-                        eprintln!("{}: no reply within {timeout}s; it will arrive in the inbox", r["from"].as_str().unwrap_or_default());
+                        eprintln!(
+                            "{}: no reply within {timeout}s; it will arrive in the inbox",
+                            r["from"].as_str().unwrap_or_default()
+                        );
                     }
                 }
             }
@@ -706,7 +802,11 @@ async fn main() -> Result<()> {
             for m in v["messages"].as_array().cloned().unwrap_or_default() {
                 if hook {
                     let s = |k: &str| m[k].as_str().unwrap_or_default().to_string();
-                    let how = if s("kind") == "ask" { format!(" ASK {}", s("id")) } else { String::new() };
+                    let how = if s("kind") == "ask" {
+                        format!(" ASK {}", s("id"))
+                    } else {
+                        String::new()
+                    };
                     println!("[letagents · {}]{how}\n{}\n", s("from"), s("text"));
                 } else {
                     println!("{m}");
@@ -728,7 +828,10 @@ async fn main() -> Result<()> {
             for m in &msgs {
                 print_msg(&me, &m.bytes()?, &mut spool)?;
             }
-            relay::ack(&me, &msgs.iter().map(|m| m.seq).collect::<Vec<_>>()).await?;
+            if !msgs.is_empty() {
+                store::sync_home()?;
+                relay::ack(&me, &msgs.iter().map(|m| m.seq).collect::<Vec<_>>()).await?;
+            }
             // Codes learned or a shared code replaced above, or a relay that lost the table: update it.
             if let Err(e) =
                 drops::sync(count.map(drops::relay_count).transpose()?.unwrap_or(false)).await
@@ -750,11 +853,11 @@ async fn invite_address(me: &Identity, code: &str) -> Result<String> {
     if let Err(e) = drops::sync(false).await {
         drops::drop_invite(code)?;
         eprintln!("warning: could not register the invite's drop code at the relay ({e}); it carries the shared code");
-        return Ok(store::identity()?.peer().address(true));
+        return store::identity()?.peer().invite(code);
     }
-    let mut p = me.peer();
-    p.drop = Some(crypto::unb64::<16>(&drop)?);
-    Ok(p.address(true))
+    let mut peer = me.peer().clone();
+    peer.set_drop_code(&drop)?;
+    peer.invite(code)
 }
 
 /// This machine's keys, created on first use (name: --me, else the host name). A new mailbox is opened
@@ -768,16 +871,32 @@ async fn ensure_identity(name: Option<String>) -> Result<Identity> {
     if let Err(e) = relay::fetch(&me).await {
         eprintln!("warning: relay not reached ({e}); the daemon opens the mailbox when it starts");
     }
-    eprintln!("created keys for \"{name}\" in {} (they never leave this machine)", store::home().display());
+    eprintln!(
+        "created keys for \"{name}\" in {} (they never leave this machine)",
+        store::home().display()
+    );
     Ok(me)
 }
 
 /// Short host name: lower case letters, digits and '-'.
 fn host_name() -> String {
-    let h = std::process::Command::new("hostname").arg("-s").output().map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();
-    let h: String = h.trim().to_lowercase().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
+    let h = std::process::Command::new("hostname")
+        .arg("-s")
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+        .unwrap_or_default();
+    let h: String = h
+        .trim()
+        .to_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
     let h: String = h.trim_matches('-').chars().take(24).collect();
-    if h.is_empty() { "machine".into() } else { h }
+    if h.is_empty() {
+        "machine".into()
+    } else {
+        h
+    }
 }
 
 /// Start the background service unless it runs (or --no-service, or a custom LETAGENTS_HOME: the service
@@ -786,8 +905,13 @@ async fn ensure_daemon(no_service: bool) {
     if daemon::call(json!({ "op": "reload" })).await.is_ok() {
         return;
     }
-    if no_service || std::env::var_os("LETAGENTS_HOME").is_some() || !(cfg!(target_os = "macos") || cfg!(target_os = "linux")) {
-        return eprintln!("no daemon running: start it with `letagents service install` (or `letagents daemon`)");
+    if no_service
+        || std::env::var_os("LETAGENTS_HOME").is_some()
+        || !(cfg!(target_os = "macos") || cfg!(target_os = "linux"))
+    {
+        return eprintln!(
+            "no daemon running: start it with `letagents service install` (or `letagents daemon`)"
+        );
     }
     if let Err(e) = service::run("install", None) {
         eprintln!("could not install the service ({e}); run: letagents daemon");
@@ -800,18 +924,46 @@ fn connect_harnesses(skip: bool) {
     if skip || std::env::var_os("LETAGENTS_HOME").is_some() {
         return;
     }
-    let Ok(exe) = std::env::current_exe() else { return };
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
     let exe = exe.to_string_lossy().to_string();
-    let run = |cmd: &str, args: &[&str]| std::process::Command::new(cmd).args(args).stdin(std::process::Stdio::null()).output().map(|o| o.status.success()).unwrap_or(false);
+    let run = |cmd: &str, args: &[&str]| {
+        std::process::Command::new(cmd)
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    };
     for (cli, label, add) in [
-        ("claude", "Claude Code", vec!["mcp", "add", "--scope", "user", "letagents", "--", exe.as_str(), "mcp"]),
-        ("codex", "Codex", vec!["mcp", "add", "letagents", "--", exe.as_str(), "mcp"]),
+        (
+            "claude",
+            "Claude Code",
+            vec![
+                "mcp",
+                "add",
+                "--scope",
+                "user",
+                "letagents",
+                "--",
+                exe.as_str(),
+                "mcp",
+            ],
+        ),
+        (
+            "codex",
+            "Codex",
+            vec!["mcp", "add", "letagents", "--", exe.as_str(), "mcp"],
+        ),
     ] {
         if !run(cli, &["--version"]) || run(cli, &["mcp", "get", "letagents"]) {
             continue;
         }
         if run(cli, &add) {
-            eprintln!("{label}: added the letagents MCP server (new sessions can send and get messages)");
+            eprintln!(
+                "{label}: added the letagents MCP server (new sessions can send and get messages)"
+            );
         } else {
             eprintln!("{label}: could not add the MCP server; run: {cli} mcp add letagents -- letagents mcp");
         }

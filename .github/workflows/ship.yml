@@ -20,13 +20,16 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable (2026-12-29)
-        with: { toolchain: stable, targets: wasm32-unknown-unknown }
+        with: { toolchain: "1.101.0", targets: wasm32-unknown-unknown }
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with: { workspaces: "cli\nrelay" }
+        with: { workspaces: "core\ncli\nrelay\nwasm" }
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with: { node-version: 22 }
+      - run: cargo test --locked --manifest-path core/Cargo.toml
       - run: cargo test --locked --manifest-path cli/Cargo.toml
       - run: cargo build --locked --release --target wasm32-unknown-unknown --manifest-path relay/Cargo.toml
+      - name: verify the zero-install client's committed WASM bundle
+        run: wasm/build.sh --check
       - name: generated pages are committed (web/src/build.py output is not stale)
         run: python3 web/src/build.py && git diff --exit-code -- web/ && test -z "$(git status --porcelain -- web/)"
       - run: cargo install --locked -q worker-build@^0.8
@@ -36,7 +39,7 @@ jobs:
       - name: idle mailbox erase (waiting mail does not keep a mailbox alive)
         timeout-minutes: 8
         run: tests/idle.sh
-      - name: post-quantum sealing (LA2 between new clients, LA1 with v0.6.2, upgrade)
+      - name: Protocol v2 hybrid sealing from the first hello
         timeout-minutes: 10
         run: tests/pq.sh
       - name: zero-install client (web/la.mjs) against the daemon
@@ -45,7 +48,7 @@ jobs:
       - name: attacks (outsider, relay operator, invites, local machine, pi-intercom)
         timeout-minutes: 12
         run: tests/attack.sh
-      - name: cost (Durable Object requests, 0.6.0 behaviour vs this tree, one hour in 3 minutes)
+      - name: cost (Durable Object requests, periodic v2 polling versus event-driven v2, one hour in 3 minutes)
         timeout-minutes: 15
         run: tests/cost.sh
 
@@ -66,7 +69,7 @@ jobs:
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - name: test audit failure on incomplete yank checks
         run: bash tests/audit.sh
-      - name: audit cli and relay lockfiles
+      - name: audit all Rust lockfiles
         run: bash .github/scripts/audit.sh
 
   msrv:
@@ -75,15 +78,17 @@ jobs:
       matrix:
         include:
           - { crate: cli, rust: "1.89.0", target: x86_64-unknown-linux-gnu }
+          - { crate: core, rust: "1.89.0", target: x86_64-unknown-linux-gnu }
           - { crate: relay, rust: "1.91.0", target: wasm32-unknown-unknown }
+          - { crate: wasm, rust: "1.89.0", target: wasm32-unknown-unknown }
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: install the minimum supported Rust version
         run: rustup toolchain install ${{ matrix.rust }} --profile minimal --target ${{ matrix.target }}
-      - if: matrix.crate == 'cli'
-        run: cargo +${{ matrix.rust }} test --locked --manifest-path cli/Cargo.toml
-      - if: matrix.crate == 'relay'
-        run: cargo +${{ matrix.rust }} check --locked --target wasm32-unknown-unknown --manifest-path relay/Cargo.toml
+      - if: matrix.target == 'x86_64-unknown-linux-gnu'
+        run: cargo +${{ matrix.rust }} test --locked --manifest-path ${{ matrix.crate }}/Cargo.toml
+      - if: matrix.target == 'wasm32-unknown-unknown'
+        run: cargo +${{ matrix.rust }} check --locked --target ${{ matrix.target }} --manifest-path ${{ matrix.crate }}/Cargo.toml
 
   # Cloudflare Workers Builds deploys the relay from the relay-live branch with its own credential (no
   # Cloudflare token in GitHub). Only a commit that passed `test`, `audit` and `msrv` reaches that branch.
@@ -115,9 +120,12 @@ jobs:
       - name: wait for Cloudflare to serve the tested commit (20 min)
         run: |
           for _ in $(seq 60); do
-            tests/prod-api.sh || exit 1   # a deploy that drops the relay API fails at once, whatever commit it is
             live=$(curl -sS -o /dev/null -D - https://letagents.talk/ | tr -d '\r' | tr '[:upper:]' '[:lower:]' | sed -n 's/^x-letagents-commit: //p')
-            [ "$live" = "$GITHUB_SHA" ] && { echo "live: $live"; exit 0; }
+            if [ "$live" = "$GITHUB_SHA" ]; then
+              tests/prod-api.sh
+              echo "live: $live"
+              exit 0
+            fi
             echo "live: ${live:-none}, want $GITHUB_SHA"
             sleep 20
           done
@@ -127,7 +135,7 @@ jobs:
         run: tests/attack.sh --prod
 
   # A release waits for the relay it may need (prod-check: letagents.talk serves this commit), so a client
-  # never sends what the live relay refuses (LA2 envelopes needed the relay first).
+  # never sends what the live relay refuses (v2 clients require the v2 relay).
   release-check:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs: prod-check

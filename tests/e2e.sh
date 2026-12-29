@@ -137,7 +137,7 @@ check "drop codes: alice and bob each confirmed a code of their own" wait_for 30
 check "drop codes: bob writes to alice with her code for him, not the shared one" python3 -c '
 import json, sys
 a, b = (json.load(open(f"{sys.argv[1]}/{m}/contacts.json")) for m in ("alice", "bob"))
-assert b["alice"]["address"].split(".")[3] == a["bob"]["our_drop"] != sys.argv[2].split(".")[3]' "$T" "$A_ADDR"
+assert b["alice"]["address"].split(".")[4] == a["bob"]["our_drop"] != sys.argv[2].split(".")[4]' "$T" "$A_ADDR"
 
 # ---------- routing: never guess a session ----------
 # A send or ask that names no agent is refused with a hint; nothing lands in a session or the machine inbox.
@@ -171,7 +171,7 @@ fi
 # ---------- one-time invite codes ----------
 # carol uses alice's invite: alice's daemon adds her at once. dave reuses the same invite: only a request.
 INV=$(la alice invite | sed -n 's/^address: *//p')
-check "invite has a 5th part (the code)" test "$(tr -cd . <<<"$INV" | wc -c | tr -d ' ')" = 4
+check "la2 invite has a sixth part (the code)" test "$(tr -cd . <<<"$INV" | wc -c | tr -d ' ')" = 5
 # join: creates carol's keys and mailbox, adds alice, sends hello with the code (one command)
 la carol join alice "$INV" --me carol >"$T/join.out" 2>&1 || { fail "join: $(cat "$T/join.out")"; }
 if wait_for 20 grep -q "added contact carol .* by invite code" "$T/alice.log"; then ok "invite: alice added carol at once"; else fail "invite: carol not added"; fi
@@ -215,9 +215,9 @@ LETAGENTS_HOME="$T/bob" LETAGENTS_RELAY="http://127.0.0.1:$(cat "$T/cap.port")" 
 wait $CAP
 [ -s "$T/env.bin" ] || die "no envelope captured"
 
-A_ID=$(cut -d. -f2 <<<"$A_ADDR")
-A_DROP=$(cut -d. -f4 <<<"$A_ADDR")
-post() { curl -s -o /dev/null -w '%{http_code}' -X POST -H "x-la-drop: $A_DROP" -H "content-type: application/octet-stream" --data-binary "@$1" "$RELAY/v1/send/$A_ID"; }
+A_ID=$(node "$ROOT/tests/attack.mjs" peer "$A_ADDR") || die "alice mailbox ID"
+A_DROP=$(cut -d. -f5 <<<"$A_ADDR")
+post() { curl -s -o /dev/null -w '%{http_code}' -X POST -H "x-la-drop: $A_DROP" -H "content-type: application/octet-stream" --data-binary "@$1" "$RELAY/v2/send/$A_ID"; }
 seen_before=$(count "$T/alice.log" "hello from a known contact")
 replays_before=$(count "$T/alice.log" "dropped replay")
 c1=$(post "$T/env.bin")
@@ -232,9 +232,9 @@ else
 fi
 
 python3 -c 'import sys; b = bytearray(open(sys.argv[1], "rb").read()); b[100] ^= 1; open(sys.argv[2], "wb").write(b)' "$T/env.bin" "$T/tampered.bin"
-tampered_before=$(count "$T/alice.log" "dropped envelope: cannot decrypt")
+tampered_before=$(count "$T/alice.log" "dropped envelope: could not decrypt")
 c3=$(post "$T/tampered.bin")
-if [ "$c3" = 202 ] && wait_for 10 logged "$T/alice.log" "dropped envelope: cannot decrypt" -gt "$tampered_before"; then
+if [ "$c3" = 202 ] && wait_for 10 logged "$T/alice.log" "dropped envelope: could not decrypt" -gt "$tampered_before"; then
   ok "tampered envelope dropped (cannot decrypt)"
 else
   fail "tamper (relay answered $c3; see $T/alice.log)"
@@ -253,11 +253,11 @@ PAGE=$(curl -fsS -A "$BROWSER_UA" -H "Accept: $BROWSER_ACCEPT" "$RELAY/")
 if grep -q "machines online" <<<"$PAGE" && grep -q '"peak_online"' <<<"$PAGE" && ! grep -q "__ONLINE__\|__MSGS_\|__STATS_" <<<"$PAGE"; then ok "home page shows live counters"; else fail "home page counters"; fi
 
 # ---------- docs: a page for browsers, the markdown file for everyone else ----------
-# get <path> <out> [curl args...]: body to <out>, headers to <out>.h (lower case)
-get() { local p=$1 o=$2; shift 2; curl -sS -o "$o" -D - "$@" "$RELAY$p" | tr -d '\r' | tr 'A-Z' 'a-z' >"$o.h"; }
-is_md() { grep -q '^content-type: text/markdown' "$1.h" && cmp -s "$1" "$2"; }
-is_html() { grep -q '^content-type: text/html' "$1.h" && head -c 15 "$1" | grep -q '<!doctype html>' && grep -q "^content-security-policy: .*script-src 'sha256-" "$1.h"; }
-varied() { grep -q '^vary: accept, user-agent$' "$1.h"; }
+# get <path> <out> [curl args...]: body to <out>, headers to <out>.h
+get() { local p=$1 o=$2; shift 2; curl -sS -o "$o" -D - "$@" "$RELAY$p" | tr -d '\r' >"$o.h"; }
+is_md() { grep -qi '^content-type: text/markdown' "$1.h" && cmp -s "$1" "$2"; }
+is_html() { grep -qi '^content-type: text/html' "$1.h" && head -c 15 "$1" | grep -q '<!doctype html>' && grep -qi "^content-security-policy: .*script-src 'sha256-" "$1.h"; }
+varied() { grep -qi '^vary: accept, user-agent$' "$1.h"; }
 B=(-A "$BROWSER_UA" -H "Accept: $BROWSER_ACCEPT")
 for d in "/:web/agents.md" "/agents.md:web/agents.md" "/protocol.md:PROTOCOL.md" "/PROTOCOL.md:PROTOCOL.md" "/skill.md:skills/letagents/SKILL.md" "/SKILL.md:skills/letagents/SKILL.md"; do
   p=${d%%:*} src=$ROOT/${d#*:} o=$T/doc
@@ -280,15 +280,22 @@ done
 get /agents.md "$T/doc" -A 'Slackbot-LinkExpanding 1.0 (+https://api.slack.com/robots)'
 check "a link-preview bot gets the HTML page (og tags)" is_html "$T/doc"
 for p in /llms.txt /llms-full.txt /security.txt /install.sh; do
-  get "$p" "$T/doc" "${B[@]}"; check "$p stays plain text for a browser" grep -q '^content-type: text/plain' "$T/doc.h"
+  get "$p" "$T/doc" "${B[@]}"; check "$p stays plain text for a browser" grep -qi '^content-type: text/plain' "$T/doc.h"
 done
+get /la.mjs "$T/la.mjs" "${B[@]}"
+check "relay serves the standalone JS client with its embedded module" cmp -s "$T/la.mjs" "$ROOT/web/la.mjs"
 get /protocol.md "$T/doc" "${B[@]}"
-check "protocol page: canonical, markdown alternate, og tags, copy script" bash -c 'grep -q "<link rel=\"canonical\" href=\"https://letagents.talk/protocol.md\">" "$0" && grep -q "<link rel=\"alternate\" type=\"text/markdown\" href=\"?raw\"" "$0" && grep -q "og:image\" content=\"https://letagents.talk/og.png" "$0" && grep -q "<h2 id=\"sealing\">" "$0"' "$T/doc"
+check "protocol page: canonical, markdown alternate, og tags, v2 section anchor" bash -c '
+  grep -Fq "<link rel=\"canonical\" href=\"https://letagents.talk/protocol.md\">" "$0" &&
+  grep -Fq "<link rel=\"alternate\" type=\"text/markdown\" href=\"?raw\"" "$0" &&
+  grep -Fq "og:image\" content=\"https://letagents.talk/og.png" "$0" &&
+  grep -Fq "<h2 id=\"sealing-and-opening\">" "$0"
+' "$T/doc"
 check "protocol page: the CSP hash matches its script" python3 -c '
 import base64, hashlib, re, sys
 html, hdr = open(sys.argv[1]).read(), open(sys.argv[1] + ".h").read()
 js = html.split("<script>", 1)[1].split("</script>", 1)[0]
-h = base64.b64encode(hashlib.sha256(js.encode()).digest()).decode().lower()
+h = base64.b64encode(hashlib.sha256(js.encode()).digest()).decode()
 assert "sha256-" + h in hdr, (h, hdr)' "$T/doc"
 for img in /strip-night.webp /strip-dawn.webp; do
   check "$img is served (under 30 KB)" bash -c '[ "$(curl -fsS -o /dev/null -w "%{http_code} %{content_type}" "$0")" = "200 image/webp" ] && [ "$(curl -fsS "$0" | wc -c)" -lt 30000 ]' "$RELAY$img"

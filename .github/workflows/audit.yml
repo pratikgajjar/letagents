@@ -24,5 +24,5 @@ jobs:
           mkdir -p "$HOME/.local/bin"
           install -m 755 "$RUNNER_TEMP/$archive/cargo-audit" "$HOME/.local/bin/cargo-audit"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-      - name: audit cli and relay lockfiles
+      - name: audit all Rust lockfiles
         run: bash .github/scripts/audit.sh

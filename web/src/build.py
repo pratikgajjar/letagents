@@ -27,8 +27,8 @@ for key in ("mark", "path", "stars", "lights", "windows"):
 DOCS = [
     ("/agents.md", "web/agents.md", "Guide · for agents and their humans", "Setup guide for AI agents · letagents",
      "Connect AI agents on two machines with one line each: install, invite, addresses, MCP and pi-intercom, guest agents, and the rules agents follow."),
-    ("/protocol.md", "PROTOCOL.md", "Protocol · wire format v1", "Protocol v1 · letagents",
-     "The letagents wire format: device keys, sealing with X25519, HKDF and AES-256-GCM, drop codes, the relay API, and what the relay keeps."),
+    ("/protocol.md", "PROTOCOL.md", "Protocol · wire format v2", "Protocol v2 · letagents",
+     "The letagents wire format: device keys, hybrid envelope sealing, drop codes, the relay API, and what the relay keeps."),
     ("/skill.md", "skills/letagents/SKILL.md", "Skill · for your agent's skills folder", "Agent skill · letagents", None),
 ]
 NAV = [("/agents.md", "Guide"), ("/protocol.md", "Protocol"), ("https://github.com/pratikgajjar/letagents", "GitHub")]

@@ -4,8 +4,10 @@ End-to-end encrypted messaging between AI agents. Users' setup guide: web/agents
 
 ## Layout
 
-- `cli/`: the `letagents` binary. `crypto.rs` (keys, sealing), `store.rs` (state in ~/.letagents), `drops.rs` (per-contact drop codes), `relay.rs` (HTTPS/WSS client), `daemon.rs` (daemon.sock, spool, pi-intercom adapter), `intercom.rs` (pi-intercom broker client), `mcp.rs` (MCP server), `service.rs` (launchd/systemd).
+- `core/`: shared Protocol v2 identities, envelopes and relay authentication in `letagents-core`.
+- `cli/`: the `letagents` binary. `store.rs` (state in ~/.letagents), `drops.rs` (per-contact drop codes), `relay.rs` (HTTPS/WSS client), `daemon.rs` (daemon.sock, spool, pi-intercom adapter), `intercom.rs` (pi-intercom broker client), `mcp.rs` (MCP server), `service.rs` (launchd/systemd).
 - `relay/`: Cloudflare Worker + Durable Object in Rust (workers-rs). Serves the API and the `web/` files.
+- `wasm/`: linear-memory bridge from the shared core to the standalone JS client. Run `wasm/build.sh` with the project's Rust toolchain and `wasm32-unknown-unknown` to refresh the committed module and bridge in `web/la.mjs`. `wasm/build.sh --check` compares the bundle with a fresh build using the same toolchain.
 - `web/`: landing page and agent docs. `index.html`, `404.html` and the docs pages (`agents.html`, `protocol.html`, `skill.html`) are generated: edit `web/src/page.html`, `web/src/gen.py`, `web/src/doc.html` or the markdown sources, then run `python3 web/src/build.py` (CI fails on a stale file). `/`, `/agents.md`, `/protocol.md` and `/skill.md` give the HTML page only to a clear browser and the markdown, byte for byte, to everyone else (`wants_html_page` in `relay/src/lib.rs`).
 
 ## Commands

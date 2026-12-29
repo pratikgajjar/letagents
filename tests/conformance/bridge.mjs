@@ -14,13 +14,18 @@
 // It does not check the Mcp-Name routing header (SEP-3415 "Routing Headers"): that rule is for servers on
 // Streamable HTTP, and letagents speaks stdio only, so tests/e2e.sh counts those rows as not applicable.
 //
-//   node bridge.mjs <port file> <server command> [args...]
+//   node bridge.mjs <port file> <letagents binary> mcp [args...]
 import http from 'node:http';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { writeFileSync } from 'node:fs';
 import readline from 'node:readline';
 
 const [portFile, cmd, ...args] = process.argv.slice(2);
+const who = spawnSync(cmd, ['whoami'], { encoding: 'utf8' });
+if (who.status !== 0 || !/^address:\s+la2\./m.test(who.stdout)) {
+  console.error('bridge: the MCP tests need a Protocol v2 identity');
+  process.exit(1);
+}
 const child = spawn(cmd, args, { stdio: ['pipe', 'pipe', 'inherit'] });
 child.on('exit', (code) => {
   console.error(`bridge: server exited (${code})`);

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Audit both lockfiles. Fail on vulnerabilities, yanked crates, or an incomplete yank check.
+# Audit all Rust lockfiles. Fail on vulnerabilities, yanked crates, or an incomplete yank check.
 # Extra arguments (for example --db ... --no-fetch) are passed to cargo audit.
 # The yank check requires regular terminal output and must stay enabled.
 set -u
@@ -29,7 +29,7 @@ PY
 diagnostics=$(mktemp) || exit 1
 trap 'rm -f "$diagnostics"' EXIT
 status=0
-for lock in cli/Cargo.lock relay/Cargo.lock; do
+for lock in cli/Cargo.lock core/Cargo.lock relay/Cargo.lock wasm/Cargo.lock; do
   echo "== $lock"
   args=()
   # RUSTSEC-2026-0620 lists only >=5.1.0 as patched, but upstream backported the same fix to

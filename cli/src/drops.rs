@@ -1,7 +1,7 @@
 //! Per-contact drop codes (PROTOCOL.md, "Drop codes"; docs/DECISIONS.md #12).
 //!
 //! Every contact gets its own drop code from us, sent inside sealed messages (`drop`) until it confirms it
-//! (`drop_ok`). The relay keeps only SHA-256 of each code, at most 64, and never learns which contact a code
+//! (`drop_ok`). The relay keeps only a hash of each code, at most 64, and never learns which contact a code
 //! belongs to. Removing a contact deletes its code at the relay, so the relay refuses its sends.
 //!
 //! The shared code (identity `drop`, in the `whoami` address) stays: contacts on older versions write with it,
@@ -11,23 +11,25 @@
 //!
 //! State in drops.json: open invites' drop codes, the pending replacement, and what the relay holds.
 
-use crate::crypto::{b64, now_ms, sha256, unb64, Identity, Inner, Peer};
 use crate::store::{self, Contact, Contacts};
 use anyhow::{bail, Result};
+use letagents_core::{
+    hash_drop_code, hash_invite_code, new_drop_code, now_ms, Identity, Inner, PeerKey,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// Most drop codes per mailbox (contacts and open invites). The relay enforces the same bound.
 pub const MAX_CODES: usize = 64;
 
-/// The body of `POST /v1/drops/<id>`: the shared code's hash and every live code's hash, sorted.
+/// The body of `POST /v2/drops/<id>`: the shared code's hash and every live code's hash, sorted.
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Default, Debug)]
 pub struct Table {
     pub shared: String,
     pub drops: Vec<Code>,
 }
 
-/// One code's SHA-256 and its expiry (ms; 0 = until removed).
+/// One code's hash and its expiry (ms; 0 = until removed).
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub struct Code {
     pub h: String,
@@ -43,7 +45,7 @@ pub struct InviteDrop {
 
 #[derive(Serialize, Deserialize, Default)]
 struct State {
-    /// Open invites: SHA-256(invite code) -> the drop code in that invite's address.
+    /// Open invites: invite code hash -> the drop code in that invite's address.
     #[serde(default)]
     invites: BTreeMap<String, InviteDrop>,
     /// A removal asked for a new shared code; done when no contact writes with the shared code.
@@ -66,33 +68,26 @@ fn state() -> Result<State> {
     store::read("drops.json")
 }
 
-/// base64url(SHA-256(code)), as the relay computes it from the `x-la-drop` header.
-pub fn hash(code: &str) -> Option<String> {
-    unb64::<16>(code).ok().map(|b| b64(&sha256(&[&b])))
-}
-
-fn new_code() -> String {
-    use rand::RngCore;
-    let mut b = [0u8; 16];
-    rand::rngs::OsRng.fill_bytes(&mut b);
-    b64(&b)
-}
-
 fn live(c: &Code) -> bool {
     c.exp == 0 || c.exp > now_ms()
 }
 
 /// Is `code` in the relay's table (as of our last update)? A code the relay does not hold is never handed out.
 fn registered(s: &State, code: &str) -> bool {
-    let Some(h) = hash(code) else { return false };
-    s.relay.as_ref().is_some_and(|t| t.drops.iter().any(|c| c.h == h && live(c)))
+    let Some(h) = hash_drop_code(code) else {
+        return false;
+    };
+    s.relay
+        .as_ref()
+        .is_some_and(|t| t.drops.iter().any(|c| c.h == h && live(c)))
 }
 
 /// Keep only invites that are still open in invites.json.
 fn prune_invites(s: &mut State) -> Result<()> {
     let open: BTreeMap<String, i64> = store::read("invites.json")?;
     let now = now_ms();
-    s.invites.retain(|k, v| v.exp > now && open.get(k).is_some_and(|e| *e > now));
+    s.invites
+        .retain(|k, v| v.exp > now && open.get(k).is_some_and(|e| *e > now));
     Ok(())
 }
 
@@ -104,13 +99,13 @@ fn in_use(s: &State, all: &Contacts) -> usize {
 fn wanted(me: &Identity, s: &State) -> Result<Table> {
     let mut drops: Vec<Code> = store::contacts()?
         .values()
-        .filter_map(|c| c.our_drop.as_deref().and_then(hash))
+        .filter_map(|c| c.our_drop.as_deref().and_then(hash_drop_code))
         .map(|h| Code { h, exp: 0 })
         .collect();
     drops.extend(
         s.invites
             .values()
-            .filter_map(|i| hash(&i.drop).map(|h| Code { h, exp: i.exp })),
+            .filter_map(|i| hash_drop_code(&i.drop).map(|h| Code { h, exp: i.exp })),
     );
     // Sorted by hash: the order says nothing about which contact a code belongs to.
     drops.sort();
@@ -124,18 +119,18 @@ fn wanted(me: &Identity, s: &State) -> Result<Table> {
 
 /// Give every contact that has no drop code its own, while fewer than MAX_CODES are in use. True if any.
 pub fn issue_missing() -> Result<bool> {
-    let mut s = state()?;
-    prune_invites(&mut s)?;
     store::update_contacts(|all| {
-        let mut n = in_use(&s, all);
+        let mut s = state()?;
+        prune_invites(&mut s)?;
+        let available = MAX_CODES.saturating_sub(in_use(&s, all));
         let mut changed = false;
-        for c in all.values_mut().filter(|c| c.our_drop.is_none()) {
-            if n >= MAX_CODES {
-                break;
-            }
-            c.our_drop = Some(new_code());
+        for c in all
+            .values_mut()
+            .filter(|c| c.our_drop.is_none())
+            .take(available)
+        {
+            c.our_drop = Some(new_drop_code());
             c.our_drop_ok = false;
-            n += 1;
             changed = true;
         }
         Ok(changed)
@@ -150,8 +145,14 @@ pub fn invite_drop(invite_code: &str, exp: i64) -> Result<String> {
         if in_use(s, &all) >= MAX_CODES {
             bail!("{MAX_CODES} drop codes in use (contacts and open invites): remove a contact or wait for invites to expire");
         }
-        let d = new_code();
-        s.invites.insert(store::invite_key(invite_code), InviteDrop { drop: d.clone(), exp });
+        let d = new_drop_code();
+        s.invites.insert(
+            hash_invite_code(invite_code),
+            InviteDrop {
+                drop: d.clone(),
+                exp,
+            },
+        );
         Ok(d)
     })
 }
@@ -159,7 +160,7 @@ pub fn invite_drop(invite_code: &str, exp: i64) -> Result<String> {
 /// Forget an invite's drop code (its invite could not be registered at the relay).
 pub fn drop_invite(invite_code: &str) -> Result<()> {
     update(|s| {
-        s.invites.remove(&store::invite_key(invite_code));
+        s.invites.remove(&hash_invite_code(invite_code));
         Ok(())
     })
 }
@@ -171,8 +172,8 @@ pub fn drop_for_invite(key: &str) -> Result<Option<String>> {
 
 /// Add the drop fields to a message for contact `c`: `drop_ok` (we write to it with this code) and, until it
 /// confirms, `drop` (write to us with this one).
-pub fn stamp(inner: &mut Inner, c: &Contact) -> Result<()> {
-    inner.drop_ok = Peer::parse(&c.address).ok().and_then(|p| p.drop).map(|d| b64(&sha256(&[&d])));
+pub fn stamp(inner: &mut Inner, c: &Contact, to: &PeerKey) -> Result<()> {
+    inner.drop_ok = to.drop_hash();
     if !c.our_drop_ok {
         let s = state()?;
         inner.drop = c.our_drop.clone().filter(|d| registered(&s, d));
@@ -182,15 +183,10 @@ pub fn stamp(inner: &mut Inner, c: &Contact) -> Result<()> {
 
 /// Our full address for a hello to `c`: with its own code when the relay holds it, else the shared code.
 pub fn hello_from(me: &Identity, c: &Contact) -> Result<String> {
-    let mut p = me.peer();
+    let mut p = me.peer().clone();
     let s = state()?;
-    if let Some(d) = c
-        .our_drop
-        .as_deref()
-        .filter(|d| registered(&s, d))
-        .and_then(|d| unb64::<16>(d).ok())
-    {
-        p.drop = Some(d);
+    if let Some(d) = c.our_drop.as_deref().filter(|d| registered(&s, d)) {
+        p.set_drop_code(d)?;
     }
     Ok(p.address(true))
 }
@@ -205,7 +201,7 @@ pub struct Learned {
 
 /// Apply the drop fields of a verified message from a known contact. Only that contact's own entry changes:
 /// a contact can choose how we reach it, nothing else.
-pub fn learn(sender: &Peer, inner: &Inner) -> Result<Learned> {
+pub fn learn(sender: &PeerKey, inner: &Inner) -> Result<Learned> {
     let mut out = Learned::default();
     if inner.drop.is_none() && inner.drop_ok.is_none() {
         return Ok(out);
@@ -214,21 +210,24 @@ pub fn learn(sender: &Peer, inner: &Inner) -> Result<Learned> {
     store::update_contacts(|all| {
         let Some(c) = all
             .values_mut()
-            .find(|c| Peer::parse(&c.address).is_ok_and(|p| p.same_keys(sender)))
+            .find(|c| PeerKey::parse(&c.address).is_ok_and(|p| p.same_keys(sender)))
         else {
             return Ok(false);
         };
         let mut changed = false;
-        if let (Some(d), Ok(mut p)) = (inner.drop.as_deref().and_then(|d| unb64::<16>(d).ok()), Peer::parse(&c.address)) {
-            if p.drop != Some(d) {
-                p.drop = Some(d);
+        if let (Some(code), Ok(mut p)) = (inner.drop.as_deref(), PeerKey::parse(&c.address)) {
+            if p.set_drop_code(code).unwrap_or(false) {
                 c.address = p.address(true);
                 out.new_code = true;
                 changed = true;
             }
         }
         if let Some(ok) = &inner.drop_ok {
-            let now_ok = c.our_drop.as_deref().and_then(hash).is_some_and(|h| &h == ok);
+            let now_ok = c
+                .our_drop
+                .as_deref()
+                .and_then(hash_drop_code)
+                .is_some_and(|h| &h == ok);
             if now_ok != c.our_drop_ok {
                 c.our_drop_ok = now_ok;
                 confirmed = now_ok;
@@ -270,8 +269,9 @@ fn rotate_if_due() -> Result<bool> {
     if !s.rotate || !waiting()?.is_empty() {
         return Ok(false);
     }
-    let me = store::identity()?;
-    store::write("identity.json", &me.with_new_drop())?;
+    let mut me = store::identity()?;
+    me.rotate_drop();
+    store::save_identity(&me)?;
     s.rotate = false;
     store::write("drops.json", &s)?;
     Ok(true)
@@ -316,11 +316,13 @@ mod tests {
 
     #[test]
     fn stamp_learn_round_trip() {
-        let dir = std::env::temp_dir().join(format!("letagents-drops-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::env::set_var("LETAGENTS_HOME", &dir);
-        let (a, b) = (Identity::generate("a"), Identity::generate("b"));
-        store::write("identity.json", &a).unwrap();
+        if !store::isolated_test(concat!(module_path!(), "::stamp_learn_round_trip")) {
+            return;
+        }
+        let (a, b) = (
+            store::create_identity("a").unwrap(),
+            Identity::generate("b"),
+        );
         let mut all = Contacts::new();
         all.insert(
             "b".into(),
@@ -347,7 +349,7 @@ mod tests {
         let code = c.our_drop.clone().unwrap();
         // Not at the relay yet: never handed out, and a hello carries the shared code.
         let mut m = Inner::default();
-        stamp(&mut m, &c).unwrap();
+        stamp(&mut m, &c, b.peer()).unwrap();
         assert!(m.drop.is_none());
         assert_eq!(m.drop_ok, Some(b.drop_hash()));
         assert_eq!(hello_from(&a, &c).unwrap(), a.peer().address(true));
@@ -356,13 +358,17 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        stamp(&mut m, &c).unwrap();
+        stamp(&mut m, &c, b.peer()).unwrap();
         assert_eq!(m.drop.as_deref(), Some(code.as_str()));
         assert!(hello_from(&a, &c).unwrap().ends_with(&code));
         // b confirms with the hash of our code, and gives us its own code.
-        let theirs = new_code();
-        let reply = Inner { drop: Some(theirs.clone()), drop_ok: hash(&code), ..Default::default() };
-        let l = learn(&b.peer(), &reply).unwrap();
+        let theirs = new_drop_code();
+        let reply = Inner {
+            drop: Some(theirs.clone()),
+            drop_ok: hash_drop_code(&code),
+            ..Default::default()
+        };
+        let l = learn(b.peer(), &reply).unwrap();
         assert!(l.new_code && !l.rotated);
         let c = store::contacts().unwrap()["b"].clone();
         assert!(c.our_drop_ok && c.address.ends_with(&theirs));
@@ -376,7 +382,6 @@ mod tests {
         .unwrap();
         assert!(after_remove().unwrap().is_empty());
         assert_ne!(store::identity().unwrap().drop_hash(), before);
-        assert_eq!(store::identity().unwrap().id(), a.id());
-        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(store::identity().unwrap().mailbox_id(), a.mailbox_id());
     }
 }

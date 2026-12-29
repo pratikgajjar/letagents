@@ -15,7 +15,9 @@ const MAX_FRAME: usize = 1024 * 1024;
 pub fn broker_socket() -> PathBuf {
     let base = std::env::var_os("PI_CODING_AGENT_DIR")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").expect("HOME")).join(".pi/agent"));
+        .unwrap_or_else(|| {
+            PathBuf::from(std::env::var_os("HOME").expect("HOME")).join(".pi/agent")
+        });
     base.join("intercom/broker.sock")
 }
 
@@ -70,11 +72,18 @@ pub fn frame(v: &Value) -> Vec<u8> {
 impl Proxy {
     /// Register `name` on the local broker with a stable session id. Local messages go to `inbound`;
     /// `closed` fires when the broker connection ends.
-    pub async fn connect(name: &str, session_id: &str, inbound: mpsc::UnboundedSender<Local>, closed: mpsc::UnboundedSender<String>) -> Result<Arc<Proxy>> {
+    pub async fn connect(
+        name: &str,
+        session_id: &str,
+        inbound: mpsc::UnboundedSender<Local>,
+        closed: mpsc::UnboundedSender<String>,
+    ) -> Result<Arc<Proxy>> {
         let sock = broker_socket();
-        let stream = UnixStream::connect(&sock).await.with_context(|| format!("no pi-intercom broker at {}", sock.display()))?;
+        let stream = UnixStream::connect(&sock)
+            .await
+            .with_context(|| format!("no pi-intercom broker at {}", sock.display()))?;
         let (mut rd, mut wr) = stream.into_split();
-        let now = crate::crypto::now_ms();
+        let now = letagents_core::now_ms();
         wr.write_all(&frame(&json!({
             "type": "register",
             "sessionId": session_id,
@@ -129,7 +138,8 @@ impl Proxy {
                     Some(t @ ("delivered" | "delivery_failed")) => {
                         let id = v["messageId"].as_str().unwrap_or_default();
                         if let Some(tx) = p2.lock().unwrap().remove(id) {
-                            let _ = tx.send((t == "delivered", v["reason"].as_str().map(Into::into)));
+                            let _ =
+                                tx.send((t == "delivered", v["reason"].as_str().map(Into::into)));
                         }
                     }
                     _ => {}
@@ -137,16 +147,23 @@ impl Proxy {
             }
             let _ = closed.send(n2);
         });
-        Ok(Arc::new(Proxy { session_id: session_id.to_string(), out, pending, lists }))
+        Ok(Arc::new(Proxy {
+            session_id: session_id.to_string(),
+            out,
+            pending,
+            lists,
+        }))
     }
 
     /// Sessions on the local broker (raw intercom SessionInfo objects).
     pub async fn list(&self) -> Result<Vec<Value>> {
-        let id = uuid::Uuid::new_v4().to_string();
+        let id = letagents_core::random_uuid();
         let (tx, rx) = oneshot::channel();
         self.lists.lock().unwrap().insert(id.clone(), tx);
         self.out.send(json!({ "type": "list", "requestId": id }))?;
-        Ok(tokio::time::timeout(std::time::Duration::from_secs(5), rx).await.context("broker list timeout")??)
+        Ok(tokio::time::timeout(std::time::Duration::from_secs(5), rx)
+            .await
+            .context("broker list timeout")??)
     }
 
     /// Leave the broker.
@@ -154,25 +171,33 @@ impl Proxy {
         let _ = self.out.send(json!({ "type": "unregister" }));
     }
 
-    pub async fn send(&self, to: &str, text: &str, reply_to: Option<&str>, expects_reply: bool) -> Result<Sent> {
-        let id = uuid::Uuid::new_v4().to_string();
+    pub async fn send(
+        &self,
+        to: &str,
+        text: &str,
+        reply_to: Option<&str>,
+        expects_reply: bool,
+    ) -> Result<Sent> {
+        let id = letagents_core::random_uuid();
         let (tx, rx) = oneshot::channel();
         self.pending.lock().unwrap().insert(id.clone(), tx);
-        let mut message = json!({ "id": id, "timestamp": crate::crypto::now_ms(), "content": { "text": text } });
+        let mut message =
+            json!({ "id": id, "timestamp": letagents_core::now_ms(), "content": { "text": text } });
         if let Some(r) = reply_to {
             message["replyTo"] = json!(r);
         }
         if expects_reply {
             message["expectsReply"] = json!(true);
         }
-        self.out.send(json!({ "type": "send", "to": to, "message": message }))?;
-        let (delivered, reason) = tokio::time::timeout(std::time::Duration::from_secs(10), rx).await.context("broker send timeout")??;
-        Ok(Sent { id, delivered, reason })
+        self.out
+            .send(json!({ "type": "send", "to": to, "message": message }))?;
+        let (delivered, reason) = tokio::time::timeout(std::time::Duration::from_secs(10), rx)
+            .await
+            .context("broker send timeout")??;
+        Ok(Sent {
+            id,
+            delivered,
+            reason,
+        })
     }
-}
-
-/// Stable UUID-shaped session id derived from a label, so asks survive restarts.
-pub fn stable_session_id(label: &str) -> String {
-    let h = data_encoding::HEXLOWER.encode(&crate::crypto::sha256(&[b"letagents-proxy:", label.as_bytes()]));
-    format!("{}-{}-{}-{}-{}", &h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..32])
 }

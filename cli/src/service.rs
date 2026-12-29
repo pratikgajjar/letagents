@@ -12,7 +12,9 @@ fn home() -> PathBuf {
 
 pub fn run(action: &str, notify: Option<&str>) -> Result<()> {
     let exe = std::env::current_exe()?;
-    let notify_xml = notify.map(|n| format!("<string>--notify</string><string>{n}</string>")).unwrap_or_default();
+    let notify_xml = notify
+        .map(|n| format!("<string>--notify</string><string>{n}</string>"))
+        .unwrap_or_default();
     let notify_arg = notify.map(|n| format!(" --notify {n}")).unwrap_or_default();
     let log = crate::store::home().join("daemon.log");
     if cfg!(target_os = "macos") {
@@ -41,17 +43,25 @@ pub fn run(action: &str, notify: Option<&str>) -> Result<()> {
                         log.display()
                     ),
                 )?;
-                let _ = Command::new("launchctl").args(["bootout", &format!("{domain}/{LABEL}")]).status();
-                Command::new("launchctl").args(["bootstrap", &domain, &plist.to_string_lossy()]).status()?;
+                let _ = Command::new("launchctl")
+                    .args(["bootout", &format!("{domain}/{LABEL}")])
+                    .status();
+                Command::new("launchctl")
+                    .args(["bootstrap", &domain, &plist.to_string_lossy()])
+                    .status()?;
                 println!("installed {LABEL}; log: {}", log.display());
             }
             "uninstall" => {
-                let _ = Command::new("launchctl").args(["bootout", &format!("{domain}/{LABEL}")]).status();
+                let _ = Command::new("launchctl")
+                    .args(["bootout", &format!("{domain}/{LABEL}")])
+                    .status();
                 let _ = std::fs::remove_file(&plist);
                 println!("removed {LABEL}");
             }
             _ => {
-                Command::new("launchctl").args(["print", &format!("{domain}/{LABEL}")]).status()?;
+                Command::new("launchctl")
+                    .args(["print", &format!("{domain}/{LABEL}")])
+                    .status()?;
             }
         }
     } else if cfg!(target_os = "linux") {
@@ -66,25 +76,44 @@ pub fn run(action: &str, notify: Option<&str>) -> Result<()> {
                         exe.display()
                     ),
                 )?;
-                Command::new("systemctl").args(["--user", "daemon-reload"]).status()?;
-                Command::new("systemctl").args(["--user", "enable", "--now", "letagents"]).status()?;
+                Command::new("systemctl")
+                    .args(["--user", "daemon-reload"])
+                    .status()?;
+                Command::new("systemctl")
+                    .args(["--user", "enable", "--now", "letagents"])
+                    .status()?;
                 println!("installed letagents.service; logs: journalctl --user -u letagents");
             }
             "uninstall" => {
-                let _ = Command::new("systemctl").args(["--user", "disable", "--now", "letagents"]).status();
+                let _ = Command::new("systemctl")
+                    .args(["--user", "disable", "--now", "letagents"])
+                    .status();
                 let _ = std::fs::remove_file(&unit);
                 println!("removed letagents.service");
             }
             _ => {
-                Command::new("systemctl").args(["--user", "status", "letagents", "--no-pager"]).status()?;
+                Command::new("systemctl")
+                    .args(["--user", "status", "letagents", "--no-pager"])
+                    .status()?;
             }
         }
     } else {
-        bail!("service install supports macOS and Linux; run `letagents daemon` yourself elsewhere");
+        bail!(
+            "service install supports macOS and Linux; run `letagents daemon` yourself elsewhere"
+        );
     }
     Ok(())
 }
 
 fn unsafe_uid() -> String {
-    String::from_utf8(Command::new("id").arg("-u").output().map(|o| o.stdout).unwrap_or_default()).unwrap_or_default().trim().to_string()
+    String::from_utf8(
+        Command::new("id")
+            .arg("-u")
+            .output()
+            .map(|o| o.stdout)
+            .unwrap_or_default(),
+    )
+    .unwrap_or_default()
+    .trim()
+    .to_string()
 }

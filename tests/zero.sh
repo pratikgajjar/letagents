@@ -11,6 +11,7 @@ set -u
 set -m
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
+AT="$ROOT/tests/attack.mjs"
 T=$(mktemp -d)
 PIDS=()
 FAILS=0
@@ -53,6 +54,7 @@ RELAY=http://127.0.0.1:$PORT
 PIDS+=($!)
 wait_for 300 curl -fsS "$RELAY/health" || die "relay did not start on $RELAY"
 
+export LETAGENTS_RELAY=$RELAY LETAGENTS_AUTH_HOST=letagents.talk ATK_HOMES=$T
 mkdir -p "$T/pi"
 la() { local m=$1; shift; LETAGENTS_HOME="$T/$m" PI_CODING_AGENT_DIR="$T/pi" LETAGENTS_RELAY="$RELAY" LETAGENTS_AUTH_HOST=letagents.talk "$BIN" "$@"; }
 # zed: the same relay, but the client is la.mjs fed on stdin, as `curl ... | node -` would.
@@ -61,9 +63,12 @@ if [ -n "${LA_RUNTIME:-}" ]; then zed() { LETAGENTS_HOME="$T/zed" LETAGENTS_RELA
 
 la alice init alice >/dev/null || die "init alice"
 zed init zed >/dev/null || die "init zed (la.mjs)"
-A_ADDR=$(la alice whoami | sed -n 's/^address: *//p')
-Z_ADDR=$(zed whoami | sed -n 's/^address: *//p')
-check "same address from la.mjs and the binary" test "$(la zed whoami | sed -n 's/^address: *//p')" = "$Z_ADDR"
+A_WHO=$(la alice whoami)
+Z_WHO=$(zed whoami)
+A_ADDR=$(sed -n 's/^address: *//p' <<<"$A_WHO")
+Z_ADDR=$(sed -n 's/^address: *//p' <<<"$Z_WHO")
+check "Rust and WASM agree on the v2 address and safety number" test "$(la zed whoami)" = "$Z_WHO"
+[[ $A_ADDR = la2.* && $Z_ADDR = la2.* ]] || die "expected la2 addresses"
 # zed (la.mjs) joins with alice's one-time invite; alice's daemon adds zed when it reads the hello.
 A_INV=$(la alice invite | sed -n 's/^address: *//p')
 
@@ -139,12 +144,18 @@ capture() {
 import http.server, sys
 class H(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
+        if not self.path.startswith("/v2/send/v2_"):
+            self.send_response(404); self.end_headers(); return
         open(sys.argv[2], "wb").write(self.rfile.read(int(self.headers["content-length"])))
         self.send_response(202); self.end_headers()
     def log_message(self, *a): pass
 srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+srv.timeout = 5
 open(sys.argv[1], "w").write(str(srv.server_address[1]))
-srv.handle_request()
+from pathlib import Path
+for _ in range(5):
+    srv.handle_request()
+    if Path(sys.argv[2]).exists(): break
 PY
   local cap=$!
   wait_for 10 test -s "$T/cap.port" || return 1
@@ -153,16 +164,14 @@ PY
   test -s "$out"
 }
 flip() { python3 -c 'import sys; b = bytearray(open(sys.argv[1], "rb").read()); b[100] ^= 1; open(sys.argv[2], "wb").write(b)' "$1" "$2"; }
-post() { # post <address> <file>
-  curl -s -o /dev/null -w '%{http_code}' -X POST -H "x-la-drop: $(cut -d. -f4 <<<"$1")" -H "content-type: application/octet-stream" --data-binary "@$2" "$RELAY/v1/send/$(cut -d. -f2 <<<"$1")"
-}
+post() { node "$AT" post "$1" "$2" | cut -d ' ' -f1; }
 
 # la.mjs-sealed envelope, tampered, into the daemon
 capture "$T/z_env.bin" zed hello alice || die "no envelope captured from la.mjs"
 flip "$T/z_env.bin" "$T/z_bad.bin"
-before=$(count "$T/alice.log" "dropped envelope: cannot decrypt")
+before=$(count "$T/alice.log" "dropped envelope: could not decrypt")
 c=$(post "$A_ADDR" "$T/z_bad.bin")
-check "daemon drops a tampered la.mjs envelope ($c)" wait_for 10 logged "$T/alice.log" "dropped envelope: cannot decrypt" -gt "$before"
+check "daemon drops a tampered la.mjs envelope ($c)" wait_for 10 logged "$T/alice.log" "dropped envelope: could not decrypt" -gt "$before"
 before=$(count "$T/alice.log" "hello from a known contact")
 c=$(post "$A_ADDR" "$T/z_env.bin")
 check "daemon opens the untampered la.mjs envelope ($c)" wait_for 10 logged "$T/alice.log" "hello from a known contact" -gt "$before"
@@ -173,8 +182,49 @@ flip "$T/a_env.bin" "$T/a_bad.bin"
 # One inbox read for all three (the relay allows 10 inbox logins per minute per IP): tampered, good, replay.
 for f in a_bad a_env a_env; do post "$Z_ADDR" "$T/$f.bin" >/dev/null; done
 zed inbox >/dev/null 2>"$T/tamper.err"
-check "la.mjs drops a tampered daemon envelope" grep -q "dropped envelope: cannot decrypt" "$T/tamper.err"
-check "la.mjs accepts the good copy once, drops the replay" test "$(count "$T/tamper.err" "dropped")" = 2 -a "$(count "$T/tamper.err" "dropped replay")" = 1
+check "la.mjs reports a tampered daemon envelope" grep -q "could not open envelope .*could not decrypt" "$T/tamper.err"
+check "la.mjs accepts the good copy once, drops the replay" test "$(count "$T/tamper.err" "dropped replay")" = 1
+still_queued() {
+  node "$AT" get "$(node "$AT" login zed)" ip=10.8.0.1 | tail -n 1 |
+    python3 -c 'import base64, json, sys
+from pathlib import Path
+expected = base64.urlsafe_b64encode(Path(sys.argv[1]).read_bytes()).decode().rstrip("=")
+assert [m["ct"] for m in json.load(sys.stdin)["msgs"]] == [expected]
+' "$T/a_bad.bin"
+}
+check "the zero-install client acks the good copies and leaves the bad sequence queued" still_queued
+LA_NO_WS=1 zed inbox >"$T/no-ws.out" 2>"$T/no-ws.err"
+check "HTTPS polling reports the still-queued bad envelope" grep -q 'could not open envelope .*could not decrypt' "$T/no-ws.err"
+check "HTTPS polling also leaves the bad sequence queued" still_queued
+
+# Issue a restricted invite with the Rust CLI, receive the hello with WASM, and check the actual deliveries.
+BOUND=$(la zed invite --no-service --agent guide --exclusive --note visitor | sed -n 's/^address: *//p')
+la guest join zed "$BOUND" --me guest --no-service >/dev/null || die "guest joins zed"
+for kind in send ask reply list; do
+  node "$AT" seal guest "$Z_ADDR" kind="$kind" from_agent=visitor to_agent=vault body="blocked-$kind" |
+    node "$AT" post "$Z_ADDR" - >/dev/null
+done
+node "$AT" seal guest "$Z_ADDR" kind=send from_agent=visitor to_agent=guide body=allowed-guide |
+  node "$AT" post "$Z_ADDR" - >/dev/null
+zed inbox --as guide --wait 10 >"$T/bound.out" 2>"$T/bound.err"
+check "la.mjs applies the invite binding when it adds the guest" python3 -c '
+import json, sys
+from pathlib import Path
+d = Path(sys.argv[1]); c = json.loads((d / "contacts.json").read_text())["guest"]
+assert c["bind"] == {"agent": "guide", "exclusive": True} and c["note"] == "visitor"
+assert not json.loads((d / "invite_binds.json").read_text())
+' "$T/zed"
+for kind in send ask reply list; do
+  check "bound guest: la.mjs refuses $kind outside the binding" grep -q "refused $kind .*guest/visitor may not $kind" "$T/bound.err"
+done
+check "bound guest: la.mjs delivers only to the allowed agent" bash -c '
+  grep -q "$2" "$1" && ! grep -q blocked- "$1"
+' _ "$T/bound.out" '"from":"guest/visitor".*"to":"guide".*"body":"allowed-guide"'
+out=$(zed send guest "wrong local agent" --as vault 2>&1)
+check "exclusive bind restricts which local agent may write to the guest" grep -q 'only guide can send to guest' <<<"$out"
+
+check "standalone drop rotation and reply correlation regressions" node "$AT" zero-replies
+check "standalone HTTPS inbox pagination regression" node "$AT" zero-pages
 
 if [ "$FAILS" -eq 0 ]; then echo "zero: all checks passed"; else echo "zero: $FAILS check(s) failed"; fi
 [ "$FAILS" -eq 0 ]
