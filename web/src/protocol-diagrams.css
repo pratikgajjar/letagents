@@ -1,0 +1,20 @@
+  .protocol-diagram { margin: 0 0 1.4em; border: 1px solid var(--line); border-radius: 8px; background: var(--code); }
+  .diagram-panels { padding: clamp(11px, 2.4vw, 18px); }
+  .diagram-paired { display: grid; gap: var(--s3); }
+  .diagram-svg { display: block; width: 100%; max-width: 370px; height: auto; margin-inline: auto; }
+  .diagram-svg.diagram-wide { display: none; max-width: none; }
+  .diagram-card { fill: var(--lift); stroke: var(--line); }
+  .diagram-accent { stroke: color-mix(in srgb, var(--amber-ink) 45%, var(--line)); }
+  .diagram-link, .diagram-tip { fill: none; stroke: var(--amber-ink); stroke-linecap: round; stroke-linejoin: round; }
+  .diagram-link { stroke-width: 1.25; }
+  .diagram-tip { stroke-width: 1.4; }
+  .diagram-text { fill: var(--soft); font: 14px var(--sans); }
+  .diagram-title { fill: var(--ink); font-weight: 600; }
+  .diagram-heading { fill: var(--amber-ink); font-weight: 600; }
+  .protocol-diagram figcaption { border-top: 1px solid var(--line); padding: 10px clamp(11px, 2.4vw, 18px) 12px;
+    color: var(--soft); font-size: 14px; line-height: 1.55; }
+  @media (min-width: 740px) { .diagram-paired { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  @media (min-width: 760px) {
+    .diagram-svg.diagram-wide { display: block; }
+    .diagram-svg.diagram-narrow { display: none; }
+  }
