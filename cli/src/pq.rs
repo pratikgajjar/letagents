@@ -23,15 +23,20 @@ pub fn stamp(me: &Identity, inner: &mut Inner, c: &Contact) {
 
 /// Apply the ML-KEM fields of a verified message from a known contact, to that contact's own entry only.
 /// Returns true when its key is new to us.
-pub fn learn(sender: &Peer, inner: &Inner) -> bool {
+pub fn learn(sender: &Peer, inner: &Inner) -> anyhow::Result<bool> {
     let mut new_key = false;
     store::update_contacts(|all| {
-        let Some(c) = all.values_mut().find(|c| Peer::parse(&c.address).is_ok_and(|p| p.same_keys(sender))) else { return false };
+        let Some(c) = all
+            .values_mut()
+            .find(|c| Peer::parse(&c.address).is_ok_and(|p| p.same_keys(sender)))
+        else {
+            return Ok(false);
+        };
         let (changed, new) = apply(c, inner);
         new_key = new;
-        changed
-    });
-    new_key
+        Ok(changed)
+    })?;
+    Ok(new_key)
 }
 
 /// The fields of one message, applied to its sender's entry: (changed, new key).

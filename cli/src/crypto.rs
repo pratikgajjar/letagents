@@ -12,6 +12,7 @@ use rand::{rngs::OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use x25519_dalek::{PublicKey as XPublic, StaticSecret};
+use zeroize::{ZeroizeOnDrop, Zeroizing};
 
 /// Message kinds. `send`/`ask`/`reply` carry agent text; `list`/`roster` share which agents are online;
 /// `receipt` reports delivery or refusal; `hello` requests contact.
@@ -36,6 +37,17 @@ pub fn b64(b: &[u8]) -> String {
 pub fn unb64<const N: usize>(s: &str) -> Result<[u8; N]> {
     B64.decode(s)?.try_into().map_err(|_| anyhow!("expected {N} bytes"))
 }
+pub fn unb64_secret<const N: usize>(s: &str) -> Result<Zeroizing<[u8; N]>> {
+    let mut raw = Zeroizing::new(vec![0u8; s.len()]);
+    let len = B64.decode_slice(s, &mut raw)?;
+    if len != N {
+        bail!("expected {N} bytes");
+    }
+    let mut secret = Zeroizing::new([0; N]);
+    secret.copy_from_slice(&raw[..len]);
+    Ok(secret)
+}
+
 pub fn sha256(parts: &[&[u8]]) -> [u8; 32] {
     let mut h = Sha256::new();
     for p in parts {
@@ -52,19 +64,21 @@ pub fn now_ms() -> i64 {
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Identity {
     pub name: String,
-    sig: String,
-    rcv: String,
-    pub drop: String,
+    sig: Zeroizing<String>,
+    rcv: Zeroizing<String>,
+    drop: Zeroizing<String>,
     /// ML-KEM-768 seed (64 random bytes). Never derived from the other keys: a quantum computer that breaks
     /// X25519 or Ed25519 would get it too.
     #[serde(skip)]
-    pub kem: Option<[u8; 64]>,
+    pub kem: Option<Zeroizing<[u8; 64]>>,
 }
 
+impl ZeroizeOnDrop for Identity {}
+
 /// A new random ML-KEM-768 seed.
-pub fn new_kem_seed() -> [u8; 64] {
-    let mut seed = [0u8; 64];
-    OsRng.fill_bytes(&mut seed);
+pub fn new_kem_seed() -> Zeroizing<[u8; 64]> {
+    let mut seed = Zeroizing::new([0u8; 64]);
+    OsRng.fill_bytes(seed.as_mut());
     seed
 }
 
@@ -84,21 +98,28 @@ pub struct Peer {
 
 impl Identity {
     pub fn generate(name: &str) -> Self {
-        let mut drop = [0u8; 16];
-        OsRng.fill_bytes(&mut drop);
+        let mut drop = Zeroizing::new([0u8; 16]);
+        OsRng.fill_bytes(drop.as_mut());
         Identity {
             name: name.into(),
-            sig: b64(&SigningKey::generate(&mut OsRng).to_bytes()),
-            rcv: b64(&StaticSecret::random_from_rng(OsRng).to_bytes()),
-            drop: b64(&drop),
+            sig: Zeroizing::new(b64(SigningKey::generate(&mut OsRng).as_bytes())),
+            rcv: Zeroizing::new(b64(StaticSecret::random_from_rng(OsRng).as_bytes())),
+            drop: Zeroizing::new(b64(drop.as_ref())),
             kem: Some(new_kem_seed()),
         }
     }
+    pub fn validate(&self) -> Result<()> {
+        unb64_secret::<32>(&self.sig).context("invalid identity signing key")?;
+        unb64_secret::<32>(&self.rcv).context("invalid identity receiving key")?;
+        unb64_secret::<16>(&self.drop).context("invalid identity drop code")?;
+        Ok(())
+    }
+
     pub fn signing(&self) -> SigningKey {
-        SigningKey::from_bytes(&unb64::<32>(&self.sig).expect("identity sig key"))
+        SigningKey::from_bytes(&unb64_secret::<32>(&self.sig).expect("identity sig key"))
     }
     fn receiving(&self) -> StaticSecret {
-        StaticSecret::from(unb64::<32>(&self.rcv).expect("identity box key"))
+        StaticSecret::from(*unb64_secret::<32>(&self.rcv).expect("identity box key"))
     }
     pub fn peer(&self) -> Peer {
         Peer {
@@ -111,19 +132,23 @@ impl Identity {
         b64(&self.peer().sig)
     }
     pub fn drop_hash(&self) -> String {
-        b64(&sha256(&[&unb64::<16>(&self.drop).unwrap()]))
+        b64(&sha256(&[unb64_secret::<16>(&self.drop).unwrap().as_ref()]))
     }
     /// The same keys with a new shared drop code (see drops.rs: the shared code is replaced after a removal).
     pub fn with_new_drop(&self) -> Identity {
-        let mut drop = [0u8; 16];
-        OsRng.fill_bytes(&mut drop);
-        Identity { drop: b64(&drop), ..self.clone() }
+        let mut drop = Zeroizing::new([0u8; 16]);
+        OsRng.fill_bytes(drop.as_mut());
+        let mut id = self.clone();
+        id.drop = Zeroizing::new(b64(drop.as_ref()));
+        id
     }
     pub fn sign(&self, msg: &[u8]) -> String {
         b64(&self.signing().sign(msg).to_bytes())
     }
     fn kem_dk(&self) -> Option<KemDk> {
-        self.kem.map(|s| KemDk::from_seed(Array::from(s)))
+        self.kem
+            .as_ref()
+            .map(|s| KemDk::from_seed(Array::from(**s)))
     }
     /// Our ML-KEM-768 encapsulation key (base64url), sent to contacts in `kem` until they confirm it.
     pub fn kem_public(&self) -> Option<String> {
@@ -202,27 +227,39 @@ pub struct Inner {
 
 #[derive(Serialize, Deserialize)]
 struct Plain {
-    inner: String,
+    inner: Zeroizing<String>,
     sig: String,
 }
 
-fn derive_key(shared: &[u8; 32], eph: &[u8; 32], rcv: &[u8; 32]) -> [u8; 32] {
+fn derive_key(shared: &[u8; 32], eph: &[u8; 32], rcv: &[u8; 32]) -> Zeroizing<[u8; 32]> {
     let mut salt = [0u8; 64];
     salt[..32].copy_from_slice(eph);
     salt[32..].copy_from_slice(rcv);
-    let mut key = [0u8; 32];
-    Hkdf::<Sha256>::new(Some(&salt), shared).expand(HKDF_INFO, &mut key).expect("hkdf length");
+    let mut key = Zeroizing::new([0u8; 32]);
+    Hkdf::<Sha256>::new(Some(&salt), shared)
+        .expand(HKDF_INFO, key.as_mut())
+        .expect("hkdf length");
     key
 }
 fn aad(rcpt_id: &str) -> Vec<u8> {
     [b"letagents-v1".as_slice(), rcpt_id.as_bytes()].concat()
 }
 
-fn derive_key_v2(x: &[u8; 32], k: &[u8], eph: &[u8; 32], rcv: &[u8; 32], kem_ct: &[u8]) -> [u8; 32] {
+fn derive_key_v2(
+    x: &[u8; 32],
+    k: &[u8],
+    eph: &[u8; 32],
+    rcv: &[u8; 32],
+    kem_ct: &[u8],
+) -> Zeroizing<[u8; 32]> {
     let salt = [eph.as_slice(), rcv, &sha256(&[kem_ct])].concat();
-    let ikm = [x.as_slice(), k].concat();
-    let mut key = [0u8; 32];
-    Hkdf::<Sha256>::new(Some(&salt), &ikm).expand(HKDF_INFO_V2, &mut key).expect("hkdf length");
+    let mut ikm = Zeroizing::new([0u8; 64]);
+    ikm[..32].copy_from_slice(x);
+    ikm[32..].copy_from_slice(k);
+    let mut key = Zeroizing::new([0u8; 32]);
+    Hkdf::<Sha256>::new(Some(&salt), ikm.as_ref())
+        .expand(HKDF_INFO_V2, key.as_mut())
+        .expect("hkdf length");
     key
 }
 fn aad_v2(rcpt_id: &str) -> Vec<u8> {
@@ -241,29 +278,50 @@ pub fn seal(me: &Identity, to: &Peer, kem: Option<&str>, inner: &Inner) -> Resul
     let (kem_ct, kem_shared) = match &ek {
         Some(ek) => {
             let (ct, k) = ek.encapsulate();
-            (Some(ct.to_vec()), Some(k.to_vec()))
+            (Some(ct.to_vec()), Some(Zeroizing::new(k)))
         }
         None => (None, None),
     };
-    let inner_json = serde_json::to_string(inner)?;
-    let signed = match &kem_ct {
+    let inner_json = Zeroizing::new(serde_json::to_string(inner)?);
+    let signed = Zeroizing::new(match &kem_ct {
         Some(ct) => [MSG_DOMAIN_V2, &eph_pub, &sha256(&[ct]), b"\n", inner_json.as_bytes()].concat(),
         None => [MSG_DOMAIN, &eph_pub, b"\n", inner_json.as_bytes()].concat(),
-    };
-    let plain = serde_json::to_vec(&Plain { inner: inner_json, sig: me.sign(&signed) })?;
-    let mut padded = plain;
+    });
+    let mut padded = Zeroizing::new(Vec::new());
+    serde_json::to_writer(
+        &mut *padded,
+        &Plain {
+            inner: inner_json,
+            sig: me.sign(&signed),
+        },
+    )?;
     let pad = (1024 - padded.len() % 1024) % 1024;
-    padded.extend(std::iter::repeat_n(b' ', pad));
+    let mut payload = Zeroizing::new(vec![b' '; padded.len() + pad]);
+    payload[..padded.len()].copy_from_slice(&padded);
 
     let shared = eph.diffie_hellman(&XPublic::from(to.rcv));
     let (key, aad, head) = match (&kem_ct, &kem_shared) {
-        (Some(ct), Some(k)) => (derive_key_v2(shared.as_bytes(), k, &eph_pub, &to.rcv, ct), aad_v2(&to.id()), [b"LA2".as_slice(), &eph_pub, ct].concat()),
-        _ => (derive_key(shared.as_bytes(), &eph_pub, &to.rcv), aad(&to.id()), [b"LA1".as_slice(), &eph_pub].concat()),
+        (Some(ct), Some(k)) => (
+            derive_key_v2(shared.as_bytes(), k.as_slice(), &eph_pub, &to.rcv, ct),
+            aad_v2(&to.id()),
+            [b"LA2".as_slice(), &eph_pub, ct].concat(),
+        ),
+        _ => (
+            derive_key(shared.as_bytes(), &eph_pub, &to.rcv),
+            aad(&to.id()),
+            [b"LA1".as_slice(), &eph_pub].concat(),
+        ),
     };
     let mut nonce = [0u8; 12];
     OsRng.fill_bytes(&mut nonce);
-    let ct = Aes256Gcm::new_from_slice(&key)?
-        .encrypt(Nonce::from_slice(&nonce), Payload { msg: &padded, aad: &aad })
+    let ct = Aes256Gcm::new_from_slice(key.as_ref())?
+        .encrypt(
+            Nonce::from_slice(&nonce),
+            Payload {
+                msg: &payload,
+                aad: &aad,
+            },
+        )
         .map_err(|_| anyhow!("encrypt failed"))?;
     Ok([head.as_slice(), &nonce, &ct].concat())
 }
@@ -281,23 +339,39 @@ pub fn open(me: &Identity, env: &[u8]) -> Result<(Inner, Peer)> {
     let my = me.peer();
     let shared = me.receiving().diffie_hellman(&XPublic::from(eph_pub));
     let (key, aad) = if v2 {
-        let dk = me.kem_dk().context("bad envelope (LA2 without an ML-KEM key)")?;
-        let k = dk.decapsulate_slice(kem_ct).map_err(|_| anyhow!("bad envelope"))?;
-        (derive_key_v2(shared.as_bytes(), &k, &eph_pub, &my.rcv, kem_ct), aad_v2(&my.id()))
+        let dk = me
+            .kem_dk()
+            .context("bad envelope (LA2 without an ML-KEM key)")?;
+        let k = Zeroizing::new(
+            dk.decapsulate_slice(kem_ct)
+                .map_err(|_| anyhow!("bad envelope"))?,
+        );
+        (
+            derive_key_v2(shared.as_bytes(), k.as_slice(), &eph_pub, &my.rcv, kem_ct),
+            aad_v2(&my.id()),
+        )
     } else {
         (derive_key(shared.as_bytes(), &eph_pub, &my.rcv), aad(&my.id()))
     };
-    let padded = Aes256Gcm::new_from_slice(&key)?
-        .decrypt(Nonce::from_slice(nonce), Payload { msg: &body[12..], aad: &aad })
-        .map_err(|_| anyhow!("cannot decrypt (tampered, or not for us)"))?;
+    let padded = Zeroizing::new(
+        Aes256Gcm::new_from_slice(key.as_ref())?
+            .decrypt(
+                Nonce::from_slice(nonce),
+                Payload {
+                    msg: &body[12..],
+                    aad: &aad,
+                },
+            )
+            .map_err(|_| anyhow!("cannot decrypt (tampered, or not for us)"))?,
+    );
     let plain: Plain = serde_json::from_slice(padded.trim_ascii_end())?;
     let inner: Inner = serde_json::from_str(&plain.inner)?;
     let sender = Peer::parse(&inner.from)?;
-    let signed = if v2 {
+    let signed = Zeroizing::new(if v2 {
         [MSG_DOMAIN_V2, &eph_pub, &sha256(&[kem_ct]), b"\n", plain.inner.as_bytes()].concat()
     } else {
         [MSG_DOMAIN, &eph_pub, b"\n", plain.inner.as_bytes()].concat()
-    };
+    });
     VerifyingKey::from_bytes(&sender.sig)?
         .verify_strict(&signed, &Signature::from_bytes(&unb64::<64>(&plain.sig)?))
         .map_err(|_| anyhow!("bad signature"))?;
@@ -307,7 +381,7 @@ pub fn open(me: &Identity, env: &[u8]) -> Result<(Inner, Peer)> {
     if !KINDS.contains(&inner.kind.as_str()) {
         bail!("unknown kind");
     }
-    if (now_ms() - inner.ts).abs() > MAX_AGE_MS {
+    if now_ms().abs_diff(inner.ts) > MAX_AGE_MS as u64 {
         bail!("stale message");
     }
     Ok((inner, sender))
@@ -316,6 +390,26 @@ pub fn open(me: &Identity, env: &[u8]) -> Result<(Inner, Peer)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn private_key_types_zeroize_and_identity_keeps_its_json_format() {
+        fn zeroizes_on_drop<T: ZeroizeOnDrop>() {}
+        zeroizes_on_drop::<Identity>();
+        zeroizes_on_drop::<SigningKey>();
+        // x25519-dalek uses zeroize(drop) and implements Zeroize without the marker trait.
+        fn zeroizes<T: zeroize::Zeroize>() {}
+        zeroizes::<StaticSecret>();
+        zeroizes::<x25519_dalek::SharedSecret>();
+        zeroizes_on_drop::<KemDk>();
+        zeroizes_on_drop::<aes::Aes256>();
+
+        let raw = r#"{"name":"old","sig":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","rcv":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","drop":"AAAAAAAAAAAAAAAAAAAAAA"}"#;
+        let id: Identity = serde_json::from_str(raw).unwrap();
+        id.validate().unwrap();
+        assert!(id.kem.is_none());
+        assert_eq!(serde_json::to_string(&id).unwrap(), raw);
+    }
+
 
     fn msg(from: &Identity, to: &Identity, body: &str) -> Inner {
         Inner {

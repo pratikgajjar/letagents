@@ -219,7 +219,7 @@ fn bind_contact(name: &str, spec: &BindSpec) -> Result<()> {
     if let Some(agent) = &spec.agent {
         println!("{}", bind_summary(name, agent, spec.exclusive));
     }
-    if let Some(n) = store::contacts().get(name).and_then(|c| c.note.clone()) {
+    if let Some(n) = store::contacts()?.get(name).and_then(|c| c.note.clone()) {
         println!("note for {name}: {n} (a reminder in its labels, not a security control)");
     }
     Ok(())
@@ -267,7 +267,10 @@ pub async fn compose_and_send(
     from_agent: Option<String>,
     to_agent: Option<String>,
 ) -> Result<String> {
-    let c = store::contacts().get(contact).cloned().with_context(|| format!("no contact {contact}"))?;
+    let c = store::contacts()?
+        .get(contact)
+        .cloned()
+        .with_context(|| format!("no contact {contact}"))?;
     let to = Peer::parse(&c.address)?;
     let mut inner = Inner {
         v: 1,
@@ -282,7 +285,7 @@ pub async fn compose_and_send(
         body: body.into(),
         ..Default::default()
     };
-    drops::stamp(&mut inner, &c);
+    drops::stamp(&mut inner, &c)?;
     pq::stamp(me, &mut inner, &c);
     relay::deliver(&to, seal(me, &to, c.kem.as_deref(), &inner)?).await?;
     Ok(inner.id)
@@ -291,15 +294,18 @@ pub async fn compose_and_send(
 /// Send a hello to `contact`: our full address with the drop code we give it (the shared code if the relay
 /// could not be updated), and the invite code we got with its address, if any.
 async fn send_hello(me: &Identity, contact: &str) -> Result<(Peer, Contact)> {
-    drops::issue_missing();
+    drops::issue_missing()?;
     if let Err(e) = drops::sync(false).await {
         eprintln!("warning: could not update drop codes at the relay ({e}); the hello carries the shared code");
     }
-    let c = store::contacts().get(contact).cloned().with_context(|| format!("no contact {contact}"))?;
+    let c = store::contacts()?
+        .get(contact)
+        .cloned()
+        .with_context(|| format!("no contact {contact}"))?;
     let to = Peer::parse(&c.address)?;
     let mut inner = Inner {
         v: 1,
-        from: drops::hello_from(&store::identity()?, &c),
+        from: drops::hello_from(&store::identity()?, &c)?,
         to: to.id(),
         ts: now_ms(),
         id: uuid::Uuid::new_v4().to_string(),
@@ -308,7 +314,7 @@ async fn send_hello(me: &Identity, contact: &str) -> Result<(Peer, Contact)> {
         body: me.name.clone(),
         ..Default::default()
     };
-    drops::stamp(&mut inner, &c);
+    drops::stamp(&mut inner, &c)?;
     pq::stamp(me, &mut inner, &c);
     relay::deliver(&to, seal(me, &to, c.kem.as_deref(), &inner)?).await?;
     Ok((to, c))
@@ -316,12 +322,13 @@ async fn send_hello(me: &Identity, contact: &str) -> Result<(Peer, Contact)> {
 
 /// Remove a contact, revoke its drop code at the relay, and replace the shared code when no one needs it.
 async fn remove_contact(name: &str) -> Result<()> {
-    let mut all = store::contacts();
-    if all.remove(name).is_none() {
-        bail!("no contact {name}");
-    }
-    store::write("contacts.json", &all)?;
-    let waiting = drops::after_remove();
+    store::update_contacts(|all| {
+        if all.remove(name).is_none() {
+            bail!("no contact {name}");
+        }
+        Ok(true)
+    })?;
+    let waiting = drops::after_remove()?;
     match drops::sync(false).await {
         Ok(_) => println!("removed {name}; the relay refuses its drop code from now on"),
         Err(e) => println!("removed {name}; the relay was not reached ({e}): its drop code works until the daemon updates the relay"),
@@ -353,54 +360,95 @@ fn add_contact(name: &str, address: &str, allow: &str, session: Option<String>) 
     if p.drop.is_none() {
         bail!("this address has no drop secret (4th part); ask for the full address");
     }
-    let mut all = store::contacts();
-    let rules = all.get(name).map(|c| c.rules.clone()).unwrap_or_default();
-    let (bind, note) = all.get(name).map(|c| (c.bind.clone(), c.note.clone())).unwrap_or_default();
-    // The same machine again keeps the drop code we gave it; a different one gets a new code later.
-    // So does the ML-KEM key it sent us, and its confirmation of ours (pq.rs).
-    let same = all.get(name).filter(|c| Peer::parse(&c.address).is_ok_and(|o| o.same_keys(&p))).cloned().unwrap_or_default();
-    let (our_drop, our_drop_ok, kem, kem_ok, kem_ts) = (same.our_drop, same.our_drop_ok, same.kem, same.kem_ok, same.kem_ts);
-    all.insert(name.into(), Contact { address, allow: parse_allow(allow)?, session, added: now_ms(), rules, invite, our_drop, our_drop_ok, kem, kem_ok, kem_ts, bind, note });
-    store::write("contacts.json", &all)?;
+    store::update_contacts(|all| {
+        let rules = all.get(name).map(|c| c.rules.clone()).unwrap_or_default();
+        let (bind, note) = all
+            .get(name)
+            .map(|c| (c.bind.clone(), c.note.clone()))
+            .unwrap_or_default();
+        // The same machine again keeps the drop code we gave it; a different one gets a new code later.
+        // So does the ML-KEM key it sent us, and its confirmation of ours (pq.rs).
+        let same = all
+            .get(name)
+            .filter(|c| Peer::parse(&c.address).is_ok_and(|o| o.same_keys(&p)))
+            .cloned()
+            .unwrap_or_default();
+        let (our_drop, our_drop_ok, kem, kem_ok, kem_ts) = (
+            same.our_drop,
+            same.our_drop_ok,
+            same.kem,
+            same.kem_ok,
+            same.kem_ts,
+        );
+        all.insert(
+            name.into(),
+            Contact {
+                address,
+                allow: parse_allow(allow)?,
+                session,
+                added: now_ms(),
+                rules,
+                invite,
+                our_drop,
+                our_drop_ok,
+                kem,
+                kem_ok,
+                kem_ts,
+                bind,
+                note,
+            },
+        );
+        Ok(true)
+    })?;
     Ok(p)
 }
 
-fn print_msg(me: &Identity, env: &[u8], seen: &mut Seen) {
+fn print_msg(me: &Identity, env: &[u8], seen: &mut Seen) -> Result<()> {
     match open(me, env) {
         Ok((inner, sender)) => {
             if !seen.insert(&inner.id, inner.ts) {
-                return eprintln!("dropped replay {}", inner.id);
+                eprintln!("dropped replay {}", inner.id);
+                return Ok(());
             }
-            let _ = store::write("seen.json", seen);
-            if store::contact_of(&sender).is_ok() {
-                drops::learn(&sender, &inner);
-                pq::learn(&sender, &inner);
+            let all = store::contacts()?;
+            if store::contact_of(&all, &sender).is_ok() {
+                drops::learn(&sender, &inner)?;
+                pq::learn(&sender, &inner)?;
             }
             let from_agent = inner.from_agent.clone().unwrap_or_else(|| "agent".into());
             let to = inner.to_agent.clone().unwrap_or_else(|| "*".into());
-            match store::authorize(&sender, &inner.kind, &from_agent, &to) {
+            match store::authorize(&all, &sender, &inner.kind, &from_agent, &to) {
                 Ok((name, _)) => println!(
                     "{}",
                     json!({ "from": format!("{name}/{from_agent}"), "kind": inner.kind, "id": inner.id, "reply_to": inner.reply_to, "to": inner.to_agent, "ts": inner.ts, "body": inner.body })
                 ),
-                Err(r) if inner.kind == "hello" && r.starts_with("unknown sender") && inner.invite.as_deref().is_some_and(store::redeem_invite) => match store::accept_invited(&sender, &inner.body, inner.invite.as_deref().and_then(drops::take_invite), inner.invite.as_deref().unwrap_or_default()) {
-                    Ok((name, bound)) => {
-                        eprintln!("added contact {name} ({}): it used your invite code", sender.safety_number());
+                Err(r) if inner.kind == "hello" && r.starts_with("unknown sender") => {
+                    if let Some(code) = store::redeem_invite(inner.invite.as_deref())? {
+                        let (name, bound) = store::accept_invited(
+                            &sender,
+                            &inner.body,
+                            drops::take_invite(code)?,
+                            code,
+                        )?;
+                        eprintln!(
+                            "added contact {name} ({}): it used your invite code",
+                            sender.safety_number()
+                        );
                         if let Some(agent) = bound {
                             eprintln!("bound {name} to {agent}");
                         }
+                    } else {
+                        let (rid, req) = store::record_request(&sender, &inner.body, inner.ts)?;
+                        eprintln!("contact request {rid} from \"{}\" ({}); accept with your human's approval: letagents contact accept {rid} <name>", req.name, req.safety);
                     }
-                    Err(e) => eprintln!("invite from {}: {e}", sender.safety_number()),
-                },
-                Err(r) if inner.kind == "hello" && r.starts_with("unknown sender") => {
-                    let (rid, req) = store::record_request(&sender, &inner.body, inner.ts);
-                    eprintln!("contact request {rid} from \"{}\" ({}); accept with your human's approval: letagents contact accept {rid} <name>", req.name, req.safety);
                 }
                 Err(r) => eprintln!("refused {} {}: {r}", inner.kind, inner.id),
             }
+            store::write("seen.json", seen)?;
         }
         Err(e) => eprintln!("dropped envelope: {e}"),
     }
+    Ok(())
 }
 
 fn print_json(v: &serde_json::Value) -> Result<()> {
@@ -420,7 +468,7 @@ async fn main() -> Result<()> {
             let spec = bind.spec();
             if let Some(a) = &spec.agent {
                 // Check the name now, not when the invite is used.
-                store::check_bind_agent(a, None, &store::contacts())?;
+                store::check_bind_agent(a, None, &store::contacts()?)?;
             }
             let me = ensure_identity(me).await?;
             ensure_daemon(no_service).await;
@@ -448,9 +496,7 @@ async fn main() -> Result<()> {
             add_contact(&name, &invite, "send,ask,reply,list", None)?;
             // Bind before the hello: the rules hold before the inviter can write.
             if let Err(e) = bind_contact(&name, &bind.spec()) {
-                let mut all = store::contacts();
-                all.remove(&name);
-                store::write("contacts.json", &all)?;
+                store::update_contacts(|all| Ok(all.remove(&name).is_some()))?;
                 return Err(e);
             }
             let (p, _) = send_hello(&me, &name).await?;
@@ -471,18 +517,29 @@ async fn main() -> Result<()> {
                 println!("added {name}; safety number {} (compare it with their human if the address came through a channel you do not trust)", p.safety_number());
                 Ok(())
             }
-            ContactCmd::Accept { request, name, allow, bind } => {
-                let mut reqs = store::requests();
-                let r = reqs.remove(&request).with_context(|| format!("no request {request}; see `letagents requests`"))?;
+            ContactCmd::Accept {
+                request,
+                name,
+                allow,
+                bind,
+            } => {
+                let r = store::requests()?
+                    .remove(&request)
+                    .with_context(|| format!("no request {request}; see `letagents requests`"))?;
                 add_contact(&name, &r.address, &allow, None)?;
                 bind_contact(&name, &bind.spec())?;
-                store::write("requests.json", &reqs)?;
+                {
+                    let _guard = store::state_lock()?;
+                    let mut reqs = store::requests()?;
+                    reqs.remove(&request);
+                    store::write("requests.json", &reqs)?;
+                }
                 let _ = daemon::call(json!({ "op": "reload" })).await;
                 println!("accepted {name} ({})", r.safety);
                 Ok(())
             }
             ContactCmd::Ls => {
-                for (n, c) in store::contacts() {
+                for (n, c) in store::contacts()? {
                     let p = Peer::parse(&c.address)?;
                     let bound = c.bind.map(|b| format!("  bound={}{}", b.agent, if b.exclusive { " (exclusive)" } else { "" })).unwrap_or_default();
                     let note = c.note.map(|t| format!("  note: {t}")).unwrap_or_default();
@@ -507,19 +564,26 @@ async fn main() -> Result<()> {
             ContactCmd::Rm { name } => remove_contact(&name).await,
         },
         Cmd::Rule { cmd } => {
-            let mut all = store::contacts();
             match cmd {
                 RuleCmd::Add { contact, from, to, allow } => {
-                    let c = all.get_mut(&contact).with_context(|| format!("no contact {contact}"))?;
-                    c.rules.push(AgentRule { from, to, allow: parse_allow(&allow)? });
-                    if let Some(b) = &c.bind {
-                        println!("note: {contact} is bound to {}: its last rule matches every message, so a rule added after it never decides", b.agent);
-                    }
-                    store::write("contacts.json", &all)?;
+                    store::update_contacts(|all| {
+                        let c = all
+                            .get_mut(&contact)
+                            .with_context(|| format!("no contact {contact}"))?;
+                        c.rules.push(AgentRule {
+                            from,
+                            to,
+                            allow: parse_allow(&allow)?,
+                        });
+                        if let Some(b) = &c.bind {
+                            println!("note: {contact} is bound to {}: its last rule matches every message, so a rule added after it never decides", b.agent);
+                        }
+                        Ok(true)
+                    })?;
                     println!("rule added; rules apply at once");
                 }
                 RuleCmd::Ls => {
-                    for (n, c) in &all {
+                    for (n, c) in &store::contacts()? {
                         if c.rules.is_empty() {
                             println!("{n}: no rules (contact allow list applies to all agents: {})", c.allow.join(","));
                         }
@@ -529,22 +593,26 @@ async fn main() -> Result<()> {
                     }
                 }
                 RuleCmd::Rm { contact, n } => {
-                    let c = all.get_mut(&contact).with_context(|| format!("no contact {contact}"))?;
-                    if n >= c.rules.len() {
-                        bail!("no rule #{n}");
-                    }
-                    c.rules.remove(n);
-                    if let Some(b) = &c.bind {
-                        println!("warning: {contact} is still bound to {} for what that agent writes; its inbound rules changed (to undo the binding: letagents contact unbind {contact})", b.agent);
-                    }
-                    store::write("contacts.json", &all)?;
+                    store::update_contacts(|all| {
+                        let c = all
+                            .get_mut(&contact)
+                            .with_context(|| format!("no contact {contact}"))?;
+                        if n >= c.rules.len() {
+                            bail!("no rule #{n}");
+                        }
+                        c.rules.remove(n);
+                        if let Some(b) = &c.bind {
+                            println!("warning: {contact} is still bound to {} for what that agent writes; its inbound rules changed (to undo the binding: letagents contact unbind {contact})", b.agent);
+                        }
+                        Ok(true)
+                    })?;
                     println!("rule removed");
                 }
             }
             Ok(())
         }
         Cmd::Group { cmd } => {
-            let mut g = store::groups();
+            let mut g = store::groups()?;
             match cmd {
                 GroupCmd::Set { name, members } => {
                     if members.is_empty() {
@@ -569,7 +637,7 @@ async fn main() -> Result<()> {
         }
         Cmd::Remove { name } => remove_contact(&name).await,
         Cmd::Requests => {
-            for (id, r) in store::requests() {
+            for (id, r) in store::requests()? {
                 println!("{id}  \"{}\"  {}", r.name, r.safety);
             }
             Ok(())
@@ -649,14 +717,16 @@ async fn main() -> Result<()> {
         Cmd::Status => print_json(&daemon::call(json!({ "op": "status" })).await?),
         Cmd::Check => {
             let me = store::identity()?;
-            let mut seen: Seen = store::read("seen.json");
+            let mut seen: Seen = store::read("seen.json")?;
             let (msgs, count) = relay::fetch_counted(&me).await?;
             for m in &msgs {
-                print_msg(&me, &m.bytes()?, &mut seen);
+                print_msg(&me, &m.bytes()?, &mut seen)?;
             }
             relay::ack(&me, &msgs.iter().map(|m| m.seq).collect::<Vec<_>>()).await?;
             // Codes learned or a shared code replaced above, or a relay that lost the table: update it.
-            if let Err(e) = drops::sync(count.is_some_and(drops::relay_count)).await {
+            if let Err(e) =
+                drops::sync(count.map(drops::relay_count).transpose()?.unwrap_or(false)).await
+            {
                 eprintln!("warning: could not update drop codes at the relay: {e}");
             }
             Ok(())
@@ -672,7 +742,7 @@ async fn main() -> Result<()> {
 async fn invite_address(me: &Identity, code: &str) -> Result<String> {
     let drop = drops::invite_drop(code, now_ms() + store::INVITE_TTL_MS)?;
     if let Err(e) = drops::sync(false).await {
-        drops::drop_invite(code);
+        drops::drop_invite(code)?;
         eprintln!("warning: could not register the invite's drop code at the relay ({e}); it carries the shared code");
         return Ok(store::identity()?.peer().address(true));
     }
@@ -684,8 +754,8 @@ async fn invite_address(me: &Identity, code: &str) -> Result<String> {
 /// This machine's keys, created on first use (name: --me, else the host name). A new mailbox is opened
 /// at once, so contacts can write before the daemon first runs.
 async fn ensure_identity(name: Option<String>) -> Result<Identity> {
-    if let Ok(me) = store::identity() {
-        return Ok(me);
+    if store::home().join("identity.json").try_exists()? {
+        return store::identity();
     }
     let name = name.unwrap_or_else(host_name);
     let me = store::create_identity(&name)?;

@@ -6,6 +6,7 @@
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
 use ed25519_dalek::{Signature, VerifyingKey};
+use futures_util::{Stream, StreamExt};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::cell::Cell;
@@ -181,6 +182,103 @@ fn inbox_login(url: &Url, id: &str) -> std::result::Result<i64, &'static str> {
     verified.map(|_| ts_n).ok_or("bad signature")
 }
 
+struct DropAuth {
+    ts: String,
+    ts_ms: i64,
+    prefix: String,
+    key: VerifyingKey,
+    signature: Signature,
+}
+
+impl DropAuth {
+    fn parse(url: &Url, id: &str, now: i64) -> std::result::Result<Self, &'static str> {
+        let q = |k: &str| {
+            url.query_pairs()
+                .find(|(n, _)| n == k)
+                .map(|(_, v)| v.into_owned())
+                .unwrap_or_default()
+        };
+        let (ts, sig) = (q("ts"), q("sig"));
+        let ts_ms = ts.parse::<i64>().map_err(|_| "stale")?;
+        if ts.len() != 13 || now.abs_diff(ts_ms) > CLOCK_SKEW_MS as u64 {
+            return Err("stale");
+        }
+        if !is_b64_len(&sig, 86) {
+            return Err("bad auth");
+        }
+        let pk = B64
+            .decode(id)
+            .ok()
+            .and_then(|pk| pk.try_into().ok())
+            .ok_or("bad auth")?;
+        let key = VerifyingKey::from_bytes(&pk).map_err(|_| "bad auth")?;
+        let sig = B64
+            .decode(sig)
+            .ok()
+            .and_then(|sig| sig.try_into().ok())
+            .ok_or("bad auth")?;
+        let signature = Signature::from_bytes(&sig);
+        let host = url.host_str().unwrap_or_default();
+        let prefix = format!("letagents-drops-v1\n{host}\n{id}\n{ts}\n");
+        Ok(Self {
+            ts,
+            ts_ms,
+            prefix,
+            key,
+            signature,
+        })
+    }
+
+    fn verify(&self, body: &[u8]) -> std::result::Result<(), &'static str> {
+        let message = [self.prefix.as_bytes(), body].concat();
+        self.key
+            .verify_strict(&message, &self.signature)
+            .map_err(|_| "bad signature")
+    }
+}
+
+/// Stop polling on the first chunk that exceeds the cap, including requests with no Content-Length.
+async fn capped_body<E>(
+    chunks: impl Stream<Item = std::result::Result<Vec<u8>, E>>,
+    max: usize,
+) -> std::result::Result<Option<Vec<u8>>, E> {
+    futures_util::pin_mut!(chunks);
+    let mut body = Vec::new();
+    while let Some(chunk) = chunks.next().await {
+        let chunk = chunk?;
+        if chunk.len() > max - body.len() {
+            return Ok(None);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(Some(body))
+}
+
+async fn read_capped(req: &mut Request, max: usize) -> Result<Option<Vec<u8>>> {
+    if req.inner().body().is_none() {
+        return Ok(Some(Vec::new()));
+    }
+    capped_body(req.stream()?, max).await
+}
+
+fn required_limiters<T>(
+    checks: impl IntoIterator<Item = (&'static str, String)>,
+    lookup: impl Fn(&str) -> Option<T>,
+) -> std::result::Result<Vec<(T, String)>, &'static str> {
+    checks
+        .into_iter()
+        .map(|(name, key)| lookup(name).map(|limiter| (limiter, key)).ok_or(name))
+        .collect()
+}
+
+fn oversized(req: &Request, max: usize) -> Result<bool> {
+    Ok(req
+        .headers()
+        .get("content-length")?
+        .and_then(|len| len.parse::<usize>().ok())
+        .is_some_and(|len| len > max))
+}
+
 /// The deployed commit, from the optional `COMMIT` var (Workers Builds sets it at deploy: `--var
 /// COMMIT:$WORKERS_CI_COMMIT_SHA`). Public: CI polls it to see when a tested commit is live. Only a hex
 /// commit id is sent; without the var (local dev, tests) there is no header.
@@ -201,7 +299,7 @@ fn plain_http(req: &Request) -> bool {
 }
 
 #[event(fetch)]
-async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
+async fn fetch(mut req: Request, env: Env, _ctx: Context) -> Result<Response> {
     let url = req.url()?;
     let path = url.path().to_string();
     if plain_http(&req) {
@@ -289,42 +387,59 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
             "drops" => "RL_DROPS",
             _ => "RL_INBOX",
         };
-        let checks = [(per_ip, ip), ("RL_GLOBAL", "all".to_string())];
-        // The per-mailbox login limit counts only logins signed by the mailbox key (checked here, before
-        // any Durable Object wakes), so nobody else can use it up and lock the owner out.
-        let mailbox = if *op == "inbox" {
-            if let Err(e) = inbox_login(&url, id) {
-                for (limiter, key) in &checks {
-                    if let Ok(rl) = env.rate_limiter(limiter) {
-                        if !rl.limit(key.clone()).await?.success {
-                            let mut r = json(429, serde_json::json!({ "error": "slow down" }))?;
-                            r.headers_mut().set("retry-after", "30")?;
-                            return Ok(r);
-                        }
-                    }
-                }
-                return json(401, serde_json::json!({ "error": e }));
+        // Count authenticated mailbox logins separately from the per-IP and global cost limits.
+        let inbox_auth = (*op == "inbox").then(|| inbox_login(&url, id));
+        let mailbox = matches!(inbox_auth, Some(Ok(_))).then(|| ("RL_MAILBOX", id.to_string()));
+        let checks = [(per_ip, ip), ("RL_GLOBAL", "all".to_string())]
+            .into_iter()
+            .chain(mailbox);
+        let checks = match required_limiters(checks, |name| env.rate_limiter(name).ok()) {
+            Ok(checks) => checks,
+            Err(name) => {
+                console_error!("missing relay rate limiter: {name}");
+                return json(
+                    503,
+                    serde_json::json!({ "error": "rate limiting unavailable" }),
+                );
             }
-            Some(("RL_MAILBOX", id.to_string()))
-        } else {
-            None
         };
-        for (limiter, key) in checks.into_iter().chain(mailbox) {
-            if let Ok(rl) = env.rate_limiter(limiter) {
-                if !rl.limit(key).await?.success {
-                    let mut r = json(429, serde_json::json!({ "error": "slow down" }))?;
-                    r.headers_mut().set("retry-after", "30")?;
-                    return Ok(r);
-                }
+
+        if *op == "drops" {
+            let unauthorized = |error| json(401, serde_json::json!({ "error": error }));
+            let auth = match DropAuth::parse(&url, id, now_ms()) {
+                Ok(auth) => auth,
+                Err(error) => return unauthorized(error),
+            };
+            let too_large = || json(413, serde_json::json!({ "error": "too large" }));
+            if oversized(&req, MAX_DROPS_BODY)? {
+                return too_large();
+            }
+            // The existing signature covers the exact body bytes. Read at most the cap before verification.
+            let Some(body) = read_capped(&mut req, MAX_DROPS_BODY).await? else {
+                return too_large();
+            };
+            if let Err(error) = auth.verify(&body) {
+                return unauthorized(error);
+            }
+            // Forward the exact signed bytes after consuming the original stream.
+            let mut init = RequestInit::new();
+            init.with_method(Method::Post)
+                .with_body(Some(js_sys::Uint8Array::from(body.as_slice()).into()));
+            req = Request::new_with_init(url.as_str(), &init)?;
+        }
+
+        for (limiter, key) in checks {
+            if !limiter.limit(key).await?.success {
+                let mut r = json(429, serde_json::json!({ "error": "slow down" }))?;
+                r.headers_mut().set("retry-after", "30")?;
+                return Ok(r);
             }
         }
-        if matches!(*op, "send" | "drops") {
-            let max = if *op == "send" { MAX_ENVELOPE } else { MAX_DROPS_BODY };
-            if let Some(len) = req.headers().get("content-length")?.and_then(|l| l.parse::<usize>().ok()) {
-                if len > max {
-                    return json(413, serde_json::json!({ "error": if *op == "send" { "envelope too large" } else { "too large" } }));
-                }
-            }
+        if let Some(Err(error)) = inbox_auth {
+            return json(401, serde_json::json!({ "error": error }));
+        }
+        if *op == "send" && oversized(&req, MAX_ENVELOPE)? {
+            return json(413, serde_json::json!({ "error": "envelope too large" }));
         }
         let stub = env.durable_object("MAILBOX")?.id_from_name(id)?.get_stub()?;
         return stub.fetch_with_request(req).await;
@@ -443,10 +558,9 @@ impl Mailbox {
             return json(429, serde_json::json!({ "error": "slow down" }));
         }
 
-        let ct = req.bytes().await?;
-        if ct.len() > MAX_ENVELOPE {
+        let Some(ct) = read_capped(&mut req, MAX_ENVELOPE).await? else {
             return json(413, serde_json::json!({ "error": "envelope too large" }));
-        }
+        };
         // LA1: X25519. LA2: X25519 and ML-KEM-768 (its 1088-byte ciphertext after the X25519 key). See PROTOCOL.md.
         let min = if ct.starts_with(b"LA2") { MIN_ENVELOPE + 1088 } else { MIN_ENVELOPE };
         if ct.len() < min || !(ct.starts_with(b"LA1") || ct.starts_with(b"LA2")) {
@@ -527,15 +641,23 @@ impl Mailbox {
     /// holds a revoked code) cannot be replayed. The relay learns hashes and expiries, never whose they are.
     async fn drops(&self, mut req: Request, id: &str) -> Result<Response> {
         let url = req.url()?;
-        let q = |k: &str| url.query_pairs().find(|(n, _)| n == k).map(|(_, v)| v.into_owned()).unwrap_or_default();
-        let (ts, sig) = (q("ts"), q("sig"));
-        let bad = |e: &str| json(401, serde_json::json!({ "error": e }));
-        let Ok(ts_n) = ts.parse::<i64>() else { return bad("stale") };
-        if ts.len() != 13 || (now_ms() - ts_n).abs() > CLOCK_SKEW_MS {
-            return bad("stale");
+        let bad = |error| json(401, serde_json::json!({ "error": error }));
+        let auth = match DropAuth::parse(&url, id, now_ms()) {
+            Ok(auth) => auth,
+            Err(error) => return bad(error),
+        };
+        let Some(body) = read_capped(&mut req, MAX_DROPS_BODY).await? else {
+            return json(413, serde_json::json!({ "error": "too large" }));
+        };
+        if let Err(error) = auth.verify(&body) {
+            return bad(error);
         }
-        if !is_b64_len(&sig, 86) {
-            return bad("bad auth");
+        let last: i64 = self
+            .meta("drops_ts")?
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        if auth.ts_ms <= last {
+            return bad("replayed");
         }
         let now = now_ms();
         if now - self.drops_start.get() > 60_000 {
@@ -546,24 +668,6 @@ impl Mailbox {
         if self.drops_count.get() > DROPS_PER_MINUTE {
             return json(429, serde_json::json!({ "error": "slow down" }));
         }
-        let body = req.bytes().await?;
-        if body.len() > MAX_DROPS_BODY {
-            return json(413, serde_json::json!({ "error": "too large" }));
-        }
-        let host = url.host_str().unwrap_or_default();
-        let msg = [format!("letagents-drops-v1\n{host}\n{id}\n{ts}\n").as_bytes(), &body].concat();
-        let verified = (|| -> Option<()> {
-            let pk: [u8; 32] = B64.decode(id).ok()?.try_into().ok()?;
-            let sg: [u8; 64] = B64.decode(&sig).ok()?.try_into().ok()?;
-            VerifyingKey::from_bytes(&pk).ok()?.verify_strict(&msg, &Signature::from_bytes(&sg)).ok()
-        })();
-        if verified.is_none() {
-            return bad("bad signature");
-        }
-        let last: i64 = self.meta("drops_ts")?.and_then(|v| v.parse().ok()).unwrap_or(0);
-        if ts_n <= last {
-            return bad("replayed");
-        }
         let bad_table = |e: &str| json(400, serde_json::json!({ "error": e }));
         let Ok(t) = serde_json::from_slice::<DropTable>(&body) else { return bad_table("bad drop table") };
         if t.drops.len() > MAX_DROPS {
@@ -572,7 +676,7 @@ impl Mailbox {
         if !is_b64_len(&t.shared, 43) || t.drops.iter().any(|d| !is_b64_len(&d.h, 43) || d.exp < 0) {
             return bad_table("bad drop table");
         }
-        self.set_meta("drops_ts", &ts)?;
+        self.set_meta("drops_ts", &auth.ts)?;
         self.set_meta("drop_hash", &t.shared)?;
         self.set_meta("last_seen", &now.to_string())?;
         self.sql().exec("DELETE FROM drops", None)?;
@@ -1040,4 +1144,91 @@ impl DurableObject for Stats {
 
 fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ed25519_dalek::{Signer, SigningKey};
+    use futures_util::{stream, FutureExt};
+
+    #[test]
+    fn drop_signature_covers_the_endpoint_and_exact_body() {
+        let key = SigningKey::from_bytes(&[7; 32]);
+        let id = B64.encode(key.verifying_key().as_bytes());
+        let now = 1_800_000_000_000;
+        let body = br#"{"shared":"example","drops":[]}"#;
+        let prefix = format!("letagents-drops-v1\nletagents.talk\n{id}\n{now}\n");
+        let sig = key.sign(&[prefix.as_bytes(), body].concat());
+        let url = Url::parse(&format!(
+            "https://letagents.talk/v1/drops/{id}?ts={now}&sig={}",
+            B64.encode(sig.to_bytes())
+        ))
+        .unwrap();
+
+        let auth = DropAuth::parse(&url, &id, now).unwrap();
+        assert_eq!(auth.verify(body), Ok(()));
+        assert_eq!(
+            auth.verify(&[body.as_slice(), b" "].concat()),
+            Err("bad signature")
+        );
+        let other_id = B64.encode(SigningKey::from_bytes(&[9; 32]).verifying_key().as_bytes());
+        assert_eq!(
+            DropAuth::parse(&url, &other_id, now).unwrap().verify(body),
+            Err("bad signature")
+        );
+        assert!(matches!(
+            DropAuth::parse(&url, &id, now + CLOCK_SKEW_MS + 1),
+            Err("stale")
+        ));
+
+        let malformed = Url::parse(&format!(
+            "https://letagents.talk/v1/drops/{id}?ts={now}&sig=short"
+        ))
+        .unwrap();
+        assert!(matches!(
+            DropAuth::parse(&malformed, &id, now),
+            Err("bad auth")
+        ));
+    }
+
+    #[test]
+    fn streamed_bodies_stop_at_the_first_oversized_chunk() {
+        let exact = stream::iter([Ok::<_, ()>(vec![1; MAX_DROPS_BODY - 1]), Ok(vec![2])]);
+        assert_eq!(
+            capped_body(exact, MAX_DROPS_BODY)
+                .now_or_never()
+                .unwrap()
+                .unwrap()
+                .unwrap()
+                .len(),
+            MAX_DROPS_BODY
+        );
+
+        let chunks = stream::iter([Ok::<_, ()>(vec![0; MAX_ENVELOPE]), Ok(vec![1])]);
+        let tail = stream::poll_fn(
+            |_| -> std::task::Poll<Option<std::result::Result<Vec<u8>, ()>>> {
+                panic!("must not read past the overflowing chunk");
+            },
+        );
+        assert_eq!(
+            capped_body(chunks.chain(tail), MAX_ENVELOPE).now_or_never(),
+            Some(Ok(None))
+        );
+    }
+
+    #[test]
+    fn missing_rate_limit_binding_fails_closed() {
+        let keys = || {
+            [
+                ("RL_DROPS", "ip".to_string()),
+                ("RL_GLOBAL", "all".to_string()),
+            ]
+        };
+        assert_eq!(
+            required_limiters(keys(), |name| (name == "RL_DROPS").then_some(())),
+            Err("RL_GLOBAL")
+        );
+        assert_eq!(required_limiters(keys(), |_| Some(())).unwrap().len(), 2);
+    }
 }

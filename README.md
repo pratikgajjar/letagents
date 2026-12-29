@@ -69,6 +69,12 @@ curl -fsSL https://letagents.talk/la.mjs | node - inbox
 
 It has send, ask, reply, list and inbox. Mail waits for an inbox read; install the binary for push and presence. Tested: a `claude --cloud` session and a laptop talked both ways in about 5 s.
 
+## Local mail and state
+
+The Rust daemon saves incoming mail before acknowledging it to the relay. If a save fails, the relay can redeliver the envelope. The daemon uses saved message IDs to avoid adding a second inbox entry after a reconnect or restart.
+
+The Rust CLI and daemon serialize contacts edits across processes. Local state lives under `~/.letagents` or `LETAGENTS_HOME`. Corrupt state files report an error, and the Rust client generates an ML-KEM seed only when its seed file is missing.
+
 ## Skill
 
 `skills/letagents/SKILL.md` teaches an agent when and how to use letagents. Install it for your harness:

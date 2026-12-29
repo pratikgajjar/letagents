@@ -312,7 +312,14 @@ pub async fn fetch_counted(me: &Identity) -> Result<(Vec<Stored>, Option<i64>)> 
 
 /// The relay's count of drop codes differs from our last update: send the table again (in the background).
 fn check_drops(n: Option<i64>) {
-    if n.is_some_and(crate::drops::relay_count) {
+    let differs = match n.map(crate::drops::relay_count).transpose() {
+        Ok(differs) => differs.unwrap_or(false),
+        Err(e) => {
+            eprintln!("drop codes: {e:#}");
+            return;
+        }
+    };
+    if differs {
         tokio::spawn(async {
             match crate::drops::sync(true).await {
                 Ok(_) => eprintln!("drop codes: relay table restored"),
@@ -353,7 +360,7 @@ fn next_poll(cur: Duration, base: Duration, got_mail: bool) -> Duration {
     }
 }
 
-/// Live inbox over WSS. Calls `on_msg` for each stored or new envelope and acks it afterwards.
+/// Live inbox over WSS. Acks an envelope only when `on_msg` has accepted it or deliberately discarded it.
 /// A connected WSS costs the relay nothing while idle (hibernation). When WSS is unavailable, it fetches
 /// over HTTPS with backoff (an empty inbox doubles the wait, up to 2 minutes) and tries WSS every 5 minutes.
 /// `on_reach` runs each time the relay is reached again: a WSS login is ready (stored mail came first), or
@@ -361,7 +368,7 @@ fn next_poll(cur: Duration, base: Duration, got_mail: bool) -> Duration {
 pub async fn live<F, Fut, R>(me: &Identity, mut on_msg: F, on_reach: R) -> !
 where
     F: FnMut(Vec<u8>) -> Fut,
-    Fut: std::future::Future<Output = ()>,
+    Fut: std::future::Future<Output = Result<()>>,
     R: Fn(),
 {
     let poll = poll_interval(std::env::var("LETAGENTS_POLL_SECS").ok().as_deref());
@@ -410,8 +417,12 @@ where
                                     polled(Some(false), &mut reached);
                                 }
                                 ("msg", Some(seq), Some(ct)) => {
-                                    if let Ok(b) = B64.decode(ct) { on_msg(b).await; }
-                                    let _ = tx.send(Message::text(format!(r#"{{"t":"ack","seq":{seq}}}"#))).await;
+                                    // Reconnect on a local failure so the relay will resend this sequence.
+                                    if !accept_envelope(B64.decode(ct), &mut on_msg).await
+                                        || tx.send(Message::text(format!(r#"{{"t":"ack","seq":{seq}}}"#))).await.is_err()
+                                    {
+                                        break;
+                                    }
                                 }
                                 _ => {}
                             }
@@ -436,19 +447,41 @@ where
     }
 }
 
+async fn accept_envelope<F, Fut>(
+    decoded: std::result::Result<Vec<u8>, base64::DecodeError>,
+    on_msg: &mut F,
+) -> bool
+where
+    F: FnMut(Vec<u8>) -> Fut,
+    Fut: std::future::Future<Output = Result<()>>,
+{
+    match decoded {
+        Ok(bytes) => match on_msg(bytes).await {
+            Ok(()) => true,
+            Err(e) => {
+                eprintln!("inbox: holding envelope at the relay: {e:#}");
+                false
+            }
+        },
+        Err(e) => {
+            eprintln!("inbox: discarded malformed envelope: {e}");
+            true
+        }
+    }
+}
+
 /// One HTTPS fetch + ack. Some(true) when mail came, None when the relay was not reached.
 async fn poll_once<F, Fut>(me: &Identity, on_msg: &mut F) -> Option<bool>
 where
     F: FnMut(Vec<u8>) -> Fut,
-    Fut: std::future::Future<Output = ()>,
+    Fut: std::future::Future<Output = Result<()>>,
 {
     match fetch_counted(me).await {
         Ok((messages, drops)) => {
             check_drops(drops);
             let mut seqs = Vec::new();
             for message in messages {
-                if let Ok(bytes) = message.bytes() {
-                    on_msg(bytes).await;
+                if accept_envelope(B64.decode(&message.ct), on_msg).await {
                     seqs.push(message.seq);
                 }
             }
@@ -467,6 +500,20 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn ack_requires_accepting_the_envelope() {
+        let mut fail = |_: Vec<u8>| async { Err(anyhow::anyhow!("disk full")) };
+        assert!(!accept_envelope(Ok(vec![1]), &mut fail).await);
+        assert!(accept_envelope(Ok(vec![1]), &mut |_| async { Ok(()) }).await);
+        assert!(
+            accept_envelope(B64.decode("!"), &mut |_| async {
+                panic!("malformed relay data cannot be delivered")
+            })
+            .await
+        );
+    }
+
     use std::sync::Mutex;
 
     /// Env-var tests share process-global state; serialize them.

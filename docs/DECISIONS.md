@@ -2,6 +2,16 @@
 
 Each entry: the decision, the reason, and what would change it. Newest first.
 
+## 16. Save incoming mail before acknowledging it
+
+The Rust daemon saves deliverable mail and its message ID in one spool update. The update syncs the new file, renames it, then syncs the directory. A failed save leaves the relay envelope eligible for redelivery. The daemon acknowledges a committed ID without queuing it again, including after restart. Older daemon versions wrote `seen.json` before saving mail, so a standalone legacy marker is insufficient evidence of delivery. Mail already queued in an older spool supplies its ID when the new daemon loads it.
+
+A live push reserves its spool entry in memory while the on-disk copy remains available after a crash. A successful harness confirmation removes the entry. A crash between harness acceptance and the local save can lead to another push on restart.
+
+The Rust CLI and daemon hold the same exclusive file lock across contacts read-modify-write operations. State files use uniquely named private temporary files and synced atomic replacement. Missing optional state starts empty, and corrupt state surfaces an error. An ML-KEM seed is generated only if its file is absent. The Rust client uses zeroizing types for private key and seed buffers and intermediate shared and derived keys.
+
+The relay preflights drop authentication fields, bounds the body while streaming, then verifies the signature before charging the drop update limits. The existing signature covers the exact request body. Send envelopes are also capped during streaming, and a missing rate-limit binding makes the relay return 503.
+
 ## 15. Cloudflare deploys the relay; GitHub only promotes tested commits
 
 **Decision:** Cloudflare Workers Builds deploys the relay from the `relay-live` branch with its own credential. The `promote` job in `ship.yml` moves `relay-live` to a `main` commit after `test` passes (fast-forward only). The worker reports the deployed commit (`COMMIT` var, `x-letagents-commit` header), and `prod-check` waits for it, then probes production.
