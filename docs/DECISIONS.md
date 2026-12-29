@@ -2,6 +2,22 @@
 
 Each entry: the decision, the reason, and what would change it. Newest first.
 
+## 16. Save incoming mail before acknowledging it
+
+The Rust daemon saves deliverable mail and its message ID in one spool update. The update syncs the new file, renames it, then syncs the directory. Rename is the commit point for caller state. A failure before rename keeps the old state and leaves the relay envelope eligible for redelivery. A directory sync failure after rename logs a warning because the new name may be lost in a crash.
+
+The daemon and standalone Rust `check` share the committed IDs in `spool.json`. The inbox lock gives one process ownership of the spool at a time. `check` records an ID after handling the envelope and flushing any JSON output, before acknowledging it. Output can repeat if `check` stops after emitting it but before saving the ID. Older daemon versions wrote `seen.json` before saving mail, so a standalone legacy marker is insufficient evidence of delivery. Mail still queued in an older spool supplies its ID when the spool loads.
+
+A live push reserves its spool entry in memory while the on-disk copy remains available after a crash. A successful harness confirmation removes the entry. A socket ask holds that reservation through the full response write. A failed write, timeout or cancelled response releases the reservation for inbox delivery. A crash between successful delivery and saving the removal can lead to another push on restart. Native pi-intercom asks use the broker's reply link after a confirmed push. The socket reply link serves inbox and fallback delivery.
+
+Durable inbound decisions run in relay arrival order, so contact admission, routing, roster state and ask correlation are applied before processing later mail. A failed decision ends the receive batch for retry. Best-effort network replies, proxy registration and live pushes run independently of relay acknowledgements. Proxy reconciliation is serialized per contact and reads the latest accepted roster after acquiring its lock.
+
+An invite redemption record reserves the code hash for the verified hello ID and sender keys before spending the invite. It keeps the drop and binding needed to retry a failed contact write. The recorded admission lets the same hello commit its notice and schedule setup after a failed spool write, even when the contact already exists.
+
+The Rust CLI and daemon hold the same exclusive file lock across contacts read-modify-write operations. State files use uniquely named private temporary files and synced atomic replacement. Missing optional state starts empty, and corrupt state surfaces an error. An ML-KEM seed is generated only if its file is absent. The Rust client uses zeroizing types for private key and seed buffers and intermediate shared and derived keys.
+
+The relay preflights drop authentication fields, bounds the body while streaming, then verifies the signature before charging the drop update limits. The existing signature covers the exact request body. Send envelopes are also capped during streaming, and a missing rate-limit binding makes the relay return 503.
+
 ## 15. Cloudflare deploys the relay; GitHub only promotes tested commits
 
 **Decision:** Cloudflare Workers Builds deploys the relay from the `relay-live` branch with its own credential. The `promote` job in `ship.yml` moves `relay-live` to a `main` commit after `test` passes (fast-forward only). The worker reports the deployed commit (`COMMIT` var, `x-letagents-commit` header), and `prod-check` waits for it, then probes production.

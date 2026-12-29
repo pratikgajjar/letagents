@@ -1,10 +1,16 @@
 //! Local state in ~/.letagents (or $LETAGENTS_HOME): identity, contacts, pending requests, seen ids.
 
-use crate::crypto::{b64, new_kem_seed, now_ms, sha256, unb64, Identity, Peer, MAX_AGE_MS, RULE_KINDS};
+use crate::crypto::{
+    b64, new_kem_seed, now_ms, sha256, unb64_secret, Identity, Inner, Peer, MAX_AGE_MS, RULE_KINDS,
+};
 use anyhow::{bail, Context, Result};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::fs::{self, File, OpenOptions};
+use std::io::{ErrorKind, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use zeroize::Zeroizing;
 
 pub fn home() -> PathBuf {
     std::env::var_os("LETAGENTS_HOME")
@@ -16,50 +22,123 @@ fn path(name: &str) -> PathBuf {
     home().join(name)
 }
 
-pub fn read<T: DeserializeOwned + Default>(name: &str) -> T {
-    std::fs::read(path(name)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+fn read_optional<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => Zeroizing::new(bytes),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
+    };
+    serde_json::from_slice(&bytes)
+        .with_context(|| format!("parse {}", path.display()))
+        .map(Some)
 }
 
-fn ensure_home() -> Result<()> {
-    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(home())?;
+pub fn read<T: DeserializeOwned + Default>(name: &str) -> Result<T> {
+    Ok(read_optional(&path(name))?.unwrap_or_default())
+}
+
+pub fn ensure_home() -> Result<()> {
+    let home = home();
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&home)?;
     // A directory made before (by hand, or by another tool) may be open to other users: close it.
-    if std::fs::metadata(home())?.permissions().mode() & 0o077 != 0 {
-        std::fs::set_permissions(home(), std::fs::Permissions::from_mode(0o700))?;
+    if fs::metadata(&home)?.permissions().mode() & 0o077 != 0 {
+        fs::set_permissions(&home, fs::Permissions::from_mode(0o700))?;
     }
     Ok(())
+}
+
+fn write_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+    write_atomic_with_sync(path, value, File::sync_all)
+}
+
+fn write_atomic_with_sync<T: Serialize>(
+    path: &Path,
+    value: &T,
+    sync_dir: impl FnOnce(&File) -> std::io::Result<()>,
+) -> Result<()> {
+    let parent = path.parent().expect("state path has a parent");
+    let dir = File::open(parent)?;
+    let (tmp, mut file) = loop {
+        let tmp = parent.join(format!(".letagents-{}.tmp", uuid::Uuid::new_v4()));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)
+        {
+            Ok(file) => break (tmp, file),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
+    };
+    let result = (|| {
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        let mut bytes = Zeroizing::new(Vec::new());
+        serde_json::to_writer_pretty(&mut *bytes, value)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if let Err(err) = result {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    // Rename committed the new state. Keep callers in step with the destination even
+    // if the filesystem cannot confirm that the directory entry will survive power loss.
+    if let Err(e) = sync_dir(&dir) {
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "warning: could not sync directory after replacing {}: {e}",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+/// Opened in place, never replaced, so processes always lock the same file.
+fn lock_file(path: &Path) -> Result<File> {
+    let lock = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(path)?;
+    lock.lock()?;
+    Ok(lock)
 }
 
 pub fn write<T: Serialize>(name: &str, v: &T) -> Result<()> {
-    use std::os::unix::fs::OpenOptionsExt;
     ensure_home()?;
-    let tmp = path(&format!("{name}.tmp"));
-    {
-        use std::io::Write;
-        let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
-        f.write_all(&serde_json::to_vec_pretty(v)?)?;
-    }
-    std::fs::rename(tmp, path(name))?;
-    Ok(())
+    write_atomic(&path(name), v).with_context(|| format!("save {}", path(name).display()))
 }
 
 pub fn identity() -> Result<Identity> {
-    let b = std::fs::read(path("identity.json")).with_context(|| format!("no identity in {}; run: letagents init <name>", home().display()))?;
-    let mut id: Identity = serde_json::from_slice(&b)?;
+    let mut id: Identity = read_optional(&path("identity.json"))?.with_context(|| {
+        format!(
+            "no identity in {}; run: letagents init <name>",
+            home().display()
+        )
+    })?;
+    id.validate()?;
     id.kem = Some(kem_seed()?);
     Ok(id)
 }
 
 pub fn create_identity(name: &str) -> Result<Identity> {
-    if path("identity.json").exists() {
+    ensure_home()?;
+    let _lock = lock_file(&path("kem.lock"))?;
+    if path("identity.json").try_exists()? {
         bail!("{} exists; refusing to overwrite keys", path("identity.json").display());
     }
-    let id = Identity::generate(name);
-    // kem.json first, under the lock: a process that reads identity.json then finds this seed, not its own.
-    {
-        let _lock = kem_lock()?;
-        write("kem.json", &KemSeed { seed: b64(&id.kem.expect("new identity has an ML-KEM seed")) })?;
-    }
+    // Keep the seed from an interrupted initialization. Publish identity.json last.
+    let mut id = Identity::generate(name);
+    id.kem = Some(load_or_create_kem(&path("kem.json"), || {
+        id.kem.take().expect("new identity has an ML-KEM seed")
+    })?);
     write("identity.json", &id)?;
     Ok(id)
 }
@@ -68,35 +147,46 @@ fn is_zero(n: &i64) -> bool {
     *n == 0
 }
 
-/// The lock every process takes to make kem.json. Opened in place, never replaced, so all lock one file.
-fn kem_lock() -> Result<std::fs::File> {
-    use std::os::unix::fs::OpenOptionsExt;
-    ensure_home()?;
-    let lock = std::fs::OpenOptions::new().write(true).create(true).truncate(false).mode(0o600).open(path("kem.lock"))?;
-    lock.lock()?;
-    Ok(lock)
-}
-
 /// The ML-KEM-768 seed, in its own file: an older daemon rewrites identity.json without fields it does not know.
 #[derive(Serialize, Deserialize)]
 struct KemSeed {
-    seed: String,
+    seed: Zeroizing<String>,
 }
 
-/// This machine's ML-KEM-768 seed (kem.json, mode 0600). A machine from before LA2 gets one the first time
-/// any letagents process asks, under a lock, so the daemon and the CLI never make two different ones.
-fn kem_seed() -> Result<[u8; 64]> {
-    let load = || std::fs::read(path("kem.json")).ok().and_then(|b| serde_json::from_slice::<KemSeed>(&b).ok()).and_then(|k| unb64::<64>(&k.seed).ok());
-    if let Some(seed) = load() {
+fn read_kem(path: &Path) -> Result<Option<Zeroizing<[u8; 64]>>> {
+    read_optional::<KemSeed>(path)?
+        .map(|k| {
+            unb64_secret(&k.seed).with_context(|| format!("invalid seed in {}", path.display()))
+        })
+        .transpose()
+}
+
+/// Called with kem.lock held.
+fn load_or_create_kem(
+    path: &Path,
+    generate: impl FnOnce() -> Zeroizing<[u8; 64]>,
+) -> Result<Zeroizing<[u8; 64]>> {
+    if let Some(seed) = read_kem(path)? {
         return Ok(seed);
     }
-    let _lock = kem_lock()?;
-    if let Some(seed) = load() {
-        return Ok(seed);
-    }
-    let seed = new_kem_seed();
-    write("kem.json", &KemSeed { seed: b64(&seed) })?;
+    let seed = generate();
+    write_atomic(
+        path,
+        &KemSeed {
+            seed: Zeroizing::new(b64(seed.as_ref())),
+        },
+    )?;
     Ok(seed)
+}
+
+fn kem_seed() -> Result<Zeroizing<[u8; 64]>> {
+    let seed_path = path("kem.json");
+    if let Some(seed) = read_kem(&seed_path)? {
+        return Ok(seed);
+    }
+    ensure_home()?;
+    let _lock = lock_file(&path("kem.lock"))?;
+    load_or_create_kem(&seed_path, new_kem_seed)
 }
 
 /// A trusted peer and what it may do. Rules live only on this device.
@@ -197,8 +287,8 @@ pub fn check_bind_agent(agent: &str, contact: Option<&str>, all: &Contacts) -> R
 
 /// Bind contact `name` to a local agent (writes its inbound rules) and/or set its note.
 pub fn apply_bind(name: &str, spec: &BindSpec) -> Result<()> {
-    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut all = contacts();
+    let _guard = state_lock()?;
+    let mut all = contacts()?;
     if let Some(agent) = &spec.agent {
         check_bind_agent(agent, Some(name), &all)?;
     }
@@ -216,8 +306,8 @@ pub fn apply_bind(name: &str, spec: &BindSpec) -> Result<()> {
 
 /// Undo a binding: the contact may reach every agent again (its allow list applies). Returns the agent.
 pub fn unbind(name: &str) -> Result<String> {
-    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut all = contacts();
+    let _guard = state_lock()?;
+    let mut all = contacts()?;
     let c = all.get_mut(name).with_context(|| format!("no contact {name}"))?;
     let b = c.bind.take().with_context(|| format!("contact {name} is not bound"))?;
     if c.rules == bind_rules(&b.agent) {
@@ -232,9 +322,9 @@ type InviteBinds = BTreeMap<String, BindSpec>;
 
 /// Keep a binding with an invite code; it is applied when the code is used.
 pub fn save_invite_bind(code: &str, spec: &BindSpec) -> Result<()> {
-    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let live: Invites = read("invites.json");
-    let mut all: InviteBinds = read("invite_binds.json");
+    let _guard = state_lock()?;
+    let live: Invites = read("invites.json")?;
+    let mut all: InviteBinds = read("invite_binds.json")?;
     all.retain(|k, _| live.contains_key(k));
     all.insert(invite_key(code), spec.clone());
     write("invite_binds.json", &all)
@@ -261,36 +351,43 @@ pub fn new_invite() -> Result<String> {
     let mut b = [0u8; 16];
     rand::rngs::OsRng.fill_bytes(&mut b);
     let code = b64(&b);
-    let mut all: Invites = read("invites.json");
+    let _guard = state_lock()?;
+    let mut all: Invites = read("invites.json")?;
     all.retain(|_, exp| *exp > now_ms());
     all.insert(invite_key(&code), now_ms() + INVITE_TTL_MS);
     write("invites.json", &all)?;
     Ok(code)
 }
 
-/// Serializes read-modify-write of invites.json and contacts.json inside the daemon: two hellos that carry
-/// one code and arrive together must not both redeem it.
-static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-/// Read-modify-write contacts.json under the lock; `f` returns true when it changed something.
-pub fn update_contacts(f: impl FnOnce(&mut Contacts) -> bool) -> bool {
-    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut all = contacts();
-    let changed = f(&mut all);
-    if changed {
-        let _ = write("contacts.json", &all);
-    }
-    changed
+/// Serializes local state read-modify-write across CLI and daemon processes.
+pub fn state_lock() -> Result<File> {
+    ensure_home()?;
+    lock_file(&path("state.lock"))
 }
 
-/// Use an invite code: true once if it exists and has not expired; it is deleted either way.
-pub fn redeem_invite(code: &str) -> bool {
-    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut all: Invites = read("invites.json");
-    let hit = all.remove(&invite_key(code)).is_some_and(|exp| exp > now_ms());
-    all.retain(|_, exp| *exp > now_ms());
-    let _ = write("invites.json", &all);
-    hit
+/// The daemon keeps its spool in memory. Only one daemon or standalone check may own it.
+pub fn inbox_lock() -> Result<File> {
+    ensure_home()?;
+    let lock = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(path("inbox.lock"))?;
+    lock.try_lock()
+        .context("could not lock the inbox (a daemon or another check may be running)")?;
+    Ok(lock)
+}
+
+/// Read-modify-write contacts.json under the lock. Return false to skip an unchanged write.
+pub fn update_contacts(f: impl FnOnce(&mut Contacts) -> Result<bool>) -> Result<bool> {
+    let _guard = state_lock()?;
+    let mut all = contacts()?;
+    let changed = f(&mut all)?;
+    if changed {
+        write("contacts.json", &all)?;
+    }
+    Ok(changed)
 }
 
 /// An invite is an address with a 5th part, the code: `la1.<sig>.<box>.<drop>.<code>`.
@@ -303,15 +400,110 @@ pub fn split_invite(addr: &str) -> (String, Option<String>) {
     }
 }
 
-/// Add the sender of a hello that carried a valid invite code. Name: its claimed name, made unique.
-/// `our_drop`: the invite's drop code, which the joiner already writes with; it becomes this contact's code.
-/// A binding kept with the invite (`invite --agent`) is applied in the same write, so no message can come
-/// in between. Returns the name and the bound agent.
-pub fn accept_invited(sender: &Peer, claimed_name: &str, our_drop: Option<String>, code: &str) -> Result<(String, Option<String>)> {
+#[derive(Clone, Serialize, Deserialize)]
+pub struct InvitedContact {
+    pub name: String,
+    pub bound: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Redemption {
+    hello: String,
+    sender: String,
+    expires: i64,
+    drop: Option<String>,
+    bind: Option<BindSpec>,
+    accepted: Option<InvitedContact>,
+}
+
+/// Reserve an invite for this signed hello before spending it. Redelivery can finish
+/// saving the contact or report the same admission if the local notice failed.
+pub fn redeem_hello(inner: &Inner, sender: &Peer) -> Result<Option<InvitedContact>> {
+    redeem_hello_with_save(inner, sender, |all| write("contacts.json", all))
+}
+
+pub(crate) fn redeem_hello_with_save(
+    inner: &Inner,
+    sender: &Peer,
+    save_contacts: impl FnOnce(&Contacts) -> Result<()>,
+) -> Result<Option<InvitedContact>> {
+    let Some(code) = &inner.invite else {
+        return Ok(None);
+    };
+    let key = invite_key(code);
+    let _guard = state_lock()?;
+    let mut all = contacts()?;
+    let mut invites: Invites = read("invites.json")?;
+    let mut redemptions: BTreeMap<String, Redemption> = read("invite_redemptions.json")?;
+    let now = now_ms();
+    redemptions.retain(|_, redemption| redemption.expires >= now);
+    if !redemptions.contains_key(&key) {
+        let Some(expiry) = invites.get(&key).copied().filter(|expiry| *expiry > now) else {
+            return Ok(None);
+        };
+        match contact_of(&all, sender) {
+            Err(reason) if reason.starts_with("unknown sender") => {}
+            _ => return Ok(None),
+        }
+        let binds: InviteBinds = read("invite_binds.json")?;
+        redemptions.insert(
+            key.clone(),
+            Redemption {
+                hello: inner.id.clone(),
+                sender: sender.address(false),
+                expires: expiry.max(inner.ts + MAX_AGE_MS),
+                drop: crate::drops::drop_for_invite(&key)?,
+                bind: binds.get(&key).cloned(),
+                accepted: None,
+            },
+        );
+        write("invite_redemptions.json", &redemptions)?;
+    }
+    let redemption = redemptions.get_mut(&key).unwrap();
+    if redemption.hello != inner.id || !Peer::parse(&redemption.sender)?.same_keys(sender) {
+        return Ok(None);
+    }
+    if let Some(accepted) = &redemption.accepted {
+        return Ok(Some(accepted.clone()));
+    }
+    if invites.remove(&key).is_some() {
+        write("invites.json", &invites)?;
+    }
+    let accepted = match contact_of(&all, sender) {
+        Ok((name, contact)) => InvitedContact {
+            name,
+            bound: contact.bind.map(|b| b.agent),
+        },
+        Err(reason) if reason.starts_with("unknown sender") => {
+            let accepted = add_invited_contact(
+                &mut all,
+                sender,
+                &inner.body,
+                redemption.drop.clone(),
+                redemption.bind.clone(),
+            );
+            save_contacts(&all)?;
+            accepted
+        }
+        Err(reason) => bail!("could not finish invite redemption: {reason}"),
+    };
+    redemption.accepted = Some(accepted.clone());
+    redemption.drop = None;
+    redemption.bind = None;
+    write("invite_redemptions.json", &redemptions)?;
+    Ok(Some(accepted))
+}
+
+/// The binding and the invite's drop code become part of the initial contact write.
+fn add_invited_contact(
+    all: &mut Contacts,
+    sender: &Peer,
+    claimed_name: &str,
+    our_drop: Option<String>,
+    spec: Option<BindSpec>,
+) -> InvitedContact {
     let base: String = claimed_name.chars().filter(|c| c.is_ascii_alphanumeric() || "-_".contains(*c)).take(32).collect();
     let base = if base.is_empty() { "agent".to_string() } else { base };
-    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut all = contacts();
     let mut name = base.clone();
     let mut n = 2;
     while all.contains_key(&name) {
@@ -321,13 +513,11 @@ pub fn accept_invited(sender: &Peer, claimed_name: &str, our_drop: Option<String
     let allow = RULE_KINDS.iter().map(|k| k.to_string()).collect();
     let our_drop_ok = our_drop.is_some();
     let mut c = Contact { address: sender.address(true), allow, added: now_ms(), our_drop, our_drop_ok, ..Default::default() };
-    let mut binds: InviteBinds = read("invite_binds.json");
     let mut bound = None;
-    if let Some(spec) = binds.remove(&invite_key(code)) {
-        let _ = write("invite_binds.json", &binds);
+    if let Some(spec) = spec {
         c.note = spec.note.as_deref().map(clean_note).filter(|n| !n.is_empty());
         if let Some(agent) = spec.agent {
-            if bound_to(&agent, &all).is_some() || all.contains_key(&agent) {
+            if bound_to(&agent, all).is_some() || all.contains_key(&agent) {
                 // The agent was bound to someone else since the invite was made: fail closed, reach no one.
                 c.rules = vec![AgentRule { from: "*".into(), to: "*".into(), allow: vec![] }];
             } else {
@@ -338,8 +528,7 @@ pub fn accept_invited(sender: &Peer, claimed_name: &str, our_drop: Option<String
         }
     }
     all.insert(name.clone(), c);
-    write("contacts.json", &all)?;
-    Ok((name, bound))
+    InvitedContact { name, bound }
 }
 
 /// A rule for one pair of agents. `*` matches any name; `prefix*` matches by prefix.
@@ -359,13 +548,13 @@ pub fn glob(pat: &str, name: &str) -> bool {
 
 pub type Contacts = BTreeMap<String, Contact>;
 
-pub fn contacts() -> Contacts {
+pub fn contacts() -> Result<Contacts> {
     read("contacts.json")
 }
 
 /// Find the contact for a verified sender. Err if unknown or presenting a different key.
-pub fn contact_of(sender: &Peer) -> std::result::Result<(String, Contact), String> {
-    for (name, c) in contacts() {
+pub fn contact_of(all: &Contacts, sender: &Peer) -> std::result::Result<(String, Contact), String> {
+    for (name, c) in all {
         let Ok(p) = Peer::parse(&c.address) else { continue };
         if p.sig != sender.sig {
             continue;
@@ -373,14 +562,20 @@ pub fn contact_of(sender: &Peer) -> std::result::Result<(String, Contact), Strin
         if p.rcv != sender.rcv {
             return Err(format!("contact {name} presented a different key"));
         }
-        return Ok((name, c));
+        return Ok((name.clone(), c.clone()));
     }
     Err(format!("unknown sender {}", sender.safety_number()))
 }
 
 /// May this contact's agent `from` send `kind` to our agent `to`? Returns the contact on success.
-pub fn authorize(sender: &Peer, kind: &str, from: &str, to: &str) -> std::result::Result<(String, Contact), String> {
-    let (name, c) = contact_of(sender)?;
+pub fn authorize(
+    all: &Contacts,
+    sender: &Peer,
+    kind: &str,
+    from: &str,
+    to: &str,
+) -> std::result::Result<(String, Contact), String> {
+    let (name, c) = contact_of(all, sender)?;
     if !c.allow.iter().any(|k| k == kind) {
         return Err(format!("contact {name} is not allowed to {kind}"));
     }
@@ -399,8 +594,11 @@ pub fn authorize(sender: &Peer, kind: &str, from: &str, to: &str) -> std::result
 
 /// A reply to an ask that our agent sent to this same contact: the ask invited it, so per-agent rules do not
 /// apply to it (the contact's allow list does). The reply goes only to the agent that asked.
-pub fn authorize_answer(sender: &Peer) -> std::result::Result<(String, Contact), String> {
-    let (name, c) = contact_of(sender)?;
+pub fn authorize_answer(
+    all: &Contacts,
+    sender: &Peer,
+) -> std::result::Result<(String, Contact), String> {
+    let (name, c) = contact_of(all, sender)?;
     if !c.allow.iter().any(|k| k == "reply") {
         return Err(format!("contact {name} is not allowed to reply"));
     }
@@ -408,7 +606,7 @@ pub fn authorize_answer(sender: &Peer) -> std::result::Result<(String, Contact),
 }
 
 /// Groups: a name -> member addresses (`contact/agent` or `contact`). Kept on this machine only.
-pub fn groups() -> BTreeMap<String, Vec<String>> {
+pub fn groups() -> Result<BTreeMap<String, Vec<String>>> {
     read("groups.json")
 }
 
@@ -421,11 +619,11 @@ pub struct Request {
     pub ts: i64,
 }
 
-pub fn requests() -> BTreeMap<String, Request> {
+pub fn requests() -> Result<BTreeMap<String, Request>> {
     read("requests.json")
 }
 
-#[derive(Serialize, Deserialize, Default)]
+#[derive(Clone, Serialize, Deserialize, Default)]
 pub struct Seen(pub BTreeMap<String, i64>);
 
 impl Seen {
@@ -433,18 +631,22 @@ impl Seen {
     pub fn insert(&mut self, id: &str, ts: i64) -> bool {
         let cut = now_ms() - MAX_AGE_MS;
         self.0.retain(|_, t| *t >= cut);
-        self.0.insert(id.to_string(), ts).is_none()
+        if self.0.contains_key(id) {
+            return false;
+        }
+        self.0.insert(id.to_string(), ts);
+        true
     }
 }
 
 /// Queue a hello from an unknown agent as a pending contact request. Returns its short id.
 /// The id is made here, never taken from the message: a sender must not be able to pick the id of
 /// someone else's request and replace it. A new hello from the same keys keeps its id.
-pub fn record_request(sender: &Peer, claimed_name: &str, ts: i64) -> (String, Request) {
+pub fn record_request(sender: &Peer, claimed_name: &str, ts: i64) -> Result<(String, Request)> {
     let name: String = claimed_name.chars().filter(|c| c.is_ascii_alphanumeric() || "-_.".contains(*c)).take(32).collect();
     let req = Request { address: sender.address(true), name, safety: sender.safety_number(), ts };
-    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut all = requests();
+    let _guard = state_lock()?;
+    let mut all = requests()?;
     let same = |r: &Request| Peer::parse(&r.address).is_ok_and(|p| p.same_keys(sender));
     let rid = all.iter().find(|(_, r)| same(r)).map(|(k, _)| k.clone()).unwrap_or_else(|| loop {
         use rand::RngCore;
@@ -454,6 +656,187 @@ pub fn record_request(sender: &Peer, claimed_name: &str, ts: i64) -> (String, Re
         }
     });
     all.insert(rid.clone(), req.clone());
-    let _ = write("requests.json", &all);
-    (rid, req)
+    write("requests.json", &all)?;
+    Ok((rid, req))
+}
+
+#[cfg(test)]
+pub(crate) fn isolated_test(name: &str) -> bool {
+    // module_path!() includes the crate name, while the test harness lists names relative to it.
+    let (_, name) = name.split_once("::").unwrap();
+    if std::env::var("LETAGENTS_ISOLATED_TEST").as_deref() == Ok(name) {
+        return true;
+    }
+    let dir = tests::TestDir::new();
+    let result = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name, "--nocapture"])
+        .env("LETAGENTS_ISOLATED_TEST", name)
+        .env("LETAGENTS_HOME", &dir.0)
+        .env("LETAGENTS_RELAY", "http://127.0.0.1:0")
+        .env("PI_CODING_AGENT_DIR", &dir.0)
+        .env("CODEX_HOME", &dir.0)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&result.stdout);
+    assert!(
+        result.status.success() && stdout.contains("1 passed"),
+        "{}\n{}",
+        stdout,
+        String::from_utf8_lossy(&result.stderr)
+    );
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::{Command, Stdio};
+
+    pub(super) struct TestDir(pub(super) PathBuf);
+
+    impl TestDir {
+        pub(super) fn new() -> Self {
+            let path =
+                std::env::temp_dir().join(format!("letagents-store-{}", uuid::Uuid::new_v4()));
+            fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn state_missing_is_default_and_corruption_is_an_error() {
+        let dir = TestDir::new();
+        let path = dir.0.join("contacts.json");
+        let load = || read_optional::<Contacts>(&path).map(Option::unwrap_or_default);
+        assert!(load().unwrap().is_empty());
+        for corrupt in [b"{".as_slice(), b"[]", b"null"] {
+            fs::write(&path, corrupt).unwrap();
+            assert!(load().err().unwrap().to_string().contains("contacts.json"));
+            assert_eq!(fs::read(&path).unwrap(), corrupt);
+        }
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert!(load().is_err());
+    }
+
+    #[test]
+    fn kem_seed_is_generated_only_for_a_missing_file() {
+        let dir = TestDir::new();
+        let path = dir.0.join("kem.json");
+        let existing = || load_or_create_kem(&path, || panic!("must never replace this seed"));
+        let generated = load_or_create_kem(&path, || Zeroizing::new([7; 64])).unwrap();
+        assert_eq!(*generated, *existing().unwrap());
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        for corrupt in [b"{".as_slice(), br#"{"seed":"bad!"}"#, br#"{"seed":"AA"}"#] {
+            fs::write(&path, corrupt).unwrap();
+            assert!(existing().is_err());
+            assert_eq!(fs::read(&path).unwrap(), corrupt);
+        }
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert!(existing().is_err());
+    }
+
+    #[test]
+    fn atomic_replacement_is_private_and_cleans_up_on_error() {
+        let dir = TestDir::new();
+        let path = dir.0.join("identity.json");
+        write_atomic(&path, &"before").unwrap();
+        write_atomic(&path, &"after").unwrap();
+        assert_eq!(
+            read_optional::<String>(&path).unwrap().as_deref(),
+            Some("after")
+        );
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        struct BadValue;
+        impl Serialize for BadValue {
+            fn serialize<S: serde::Serializer>(
+                &self,
+                _serializer: S,
+            ) -> std::result::Result<S::Ok, S::Error> {
+                Err(serde::ser::Error::custom("serialization failed"))
+            }
+        }
+        assert!(write_atomic(&path, &BadValue).is_err());
+        assert_eq!(
+            read_optional::<String>(&path).unwrap().as_deref(),
+            Some("after")
+        );
+        let blocked = dir.0.join("blocked");
+        fs::create_dir(&blocked).unwrap();
+        assert!(write_atomic(&blocked, &"cannot replace a directory").is_err());
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn rename_commits_even_when_directory_sync_fails() {
+        let dir = TestDir::new();
+        let path = dir.0.join("spool.json");
+        write_atomic(&path, &vec!["unread"]).unwrap();
+        write_atomic_with_sync(&path, &Vec::<String>::new(), |_| {
+            Err(std::io::Error::other("directory sync failed"))
+        })
+        .unwrap();
+        assert_eq!(read_optional::<Vec<String>>(&path).unwrap(), Some(vec![]));
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn contacts_updates_are_serialized_between_processes() {
+        let Some(worker) = std::env::var_os("LETAGENTS_TEST_CONTACT_WRITER") else {
+            let dir = TestDir::new();
+            let start = |worker: &str| {
+                Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "store::tests::contacts_updates_are_serialized_between_processes",
+                    ])
+                    .env("LETAGENTS_HOME", &dir.0)
+                    .env("LETAGENTS_TEST_CONTACT_WRITER", worker)
+                    .stdout(Stdio::piped())
+                    .spawn()
+                    .unwrap()
+            };
+            let (alice, bob) = (start("alice"), start("bob"));
+            for child in [alice, bob] {
+                let result = child.wait_with_output().unwrap();
+                assert!(
+                    result.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&result.stdout)
+                );
+            }
+            let contacts = read_optional::<Contacts>(&dir.0.join("contacts.json"))
+                .unwrap()
+                .unwrap();
+            assert_eq!(contacts.len(), 2);
+            assert_eq!(contacts["alice"].added, 20);
+            assert_eq!(contacts["bob"].added, 20);
+            return;
+        };
+
+        let name = worker.into_string().unwrap();
+        for _ in 0..20 {
+            update_contacts(|all| {
+                all.entry(name.clone()).or_default().added += 1;
+                // Make the read/modify/write overlap when run without the lock.
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                Ok(true)
+            })
+            .unwrap();
+        }
+    }
 }

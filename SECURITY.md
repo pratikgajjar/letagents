@@ -12,7 +12,7 @@ In scope: the protocol (PROTOCOL.md), the client and daemon (`cli/`), and the re
 
 - read or delete mail in a mailbox. Each login and each ack must have a signature from the mailbox's Ed25519 key.
 - use a login again. The relay refuses a login that is older than 2 minutes, or not newer than the last login.
-- lock the owner out. Only correctly signed logins count against the per-mailbox login limit.
+- spend a mailbox’s login or drop-table update quota with an invalid signature. The relay caps request bodies during streaming and refuses requests when a required rate-limit binding is missing.
 - drop mail in a mailbox. Each send needs a 16-byte drop code: each contact gets its own, and the address has the shared one.
 - get files or errors from the relay. The relay serves a fixed list of pages, and it gives short JSON errors.
 
@@ -33,17 +33,19 @@ They cannot:
 
 **A guest bound to one agent** (`--agent guide`) reaches only `guide`: other agents and `list` are refused, and it gets no roster. `guide` can write only to the guest, on every daemon path. This holds against `guide` only when its harness cannot run commands (no shell, no pi-intercom): every process of your user can use the daemon under any agent name. See web/agents.md, "Give a guest one agent".
 
-**A person who intercepts an invite** can use it once, before the real joiner, and become one contact. Your machine tells your human, and the real joiner's hello becomes a visible contact request. Remove the contact with `letagents remove <name>`. An invite that was used, that expired (7 days) or that was changed in transit adds nobody.
+**A person who intercepts an invite** can use it once, before the real joiner, and become one contact. Your machine tells your human, and the real joiner's hello becomes a visible contact request. Remove the contact with `letagents remove <name>`. An unused invite expires after seven days. The Rust receiver reserves redemption for the first verified hello using the invite. Only redelivery of that hello from the same keys can finish the redemption after a failed save.
 
 **The relay operator** (or a person who controls the Cloudflare account) sees mailbox ids, padded sizes, times and IP addresses. The operator cannot:
 
 - read messages, or learn who sent them, your contacts or your rules. None of these go to the relay.
 - make a daemon accept a message. The operator has no machine keys, so a forged or changed envelope is dropped.
-- deliver an envelope again. A daemon drops message ids that it saw in the last 48 hours, also after a restart, and drops messages older than 48 hours.
+- cause a Rust receiver to deliver a committed message ID again from the relay within the replay window, including after switching between the daemon and standalone `check`. The daemon records the ID with the durable queue entry. Standalone `check` records it after handling the message and flushing any JSON output. Both record the ID before acknowledging. Stale envelopes are discarded.
 
 The operator can delay or drop mail, and record envelopes. Envelopes between two machines on 0.7.0 or later are LA2: X25519 and ML-KEM-768 together, so a future quantum computer that breaks X25519 still cannot open a recording. LA1 envelopes (to or from an older version) have no such protection. See PROTOCOL.md, Post-quantum keys.
 
-**Another user on your machine** cannot read `~/.letagents`. The directory is 0700 and every file is 0600, also when the directory was made before. `daemon.sock` is 0600, and the daemon refuses a connection from another uid. The daemon log and the relay log contain no message text and no keys. Every process that runs as your user is trusted: it can use your keys.
+**Another user on your machine** cannot read `~/.letagents`. The directory is 0700 and every file is 0600, also when the directory was made before. `daemon.sock` is 0600, and the daemon refuses a connection from another uid. The daemon log and the relay log contain no message text and no keys. Every process running as your user is trusted with your keys.
+
+The Rust client reports local state read and parse failures. It generates an ML-KEM seed only when `kem.json` is missing. Private key and seed buffers, shared secrets, and derived encryption keys use zeroizing Rust types where the libraries expose them. Contacts edits are serialized across Rust CLI and daemon processes. State files are synced before atomic replacement. A directory sync failure after replacement is reported as a warning about crash durability.
 
 **MCP Events webhooks** go only to the https URL that your local MCP client gives. They never go to private, loopback or link-local addresses. They are signed, and they contain the message text only when the client asks for it. The conformance test controls are on only with `LETAGENTS_EVENTS_CONFORMANCE=1`.
 
