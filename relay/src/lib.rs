@@ -1,15 +1,17 @@
 //! letagents.talk relay: a clueless mailbox.
 //!
 //! It stores sealed envelopes per recipient and hands them to whoever proves they hold the
-//! recipient's Ed25519 key. It never sees plaintext and never learns who sent a message.
+//! mailbox owner's signing key. It never sees plaintext and never learns who sent a message.
 //! See PROTOCOL.md.
 
-use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
-use ed25519_dalek::{Signature, VerifyingKey};
 use futures_util::{Stream, StreamExt};
+use letagents_core::{
+    csp_script_hash, encode_base64url, hash_drop_code, secure_eq, validate_envelope_header,
+    verify_relay_request, verify_relay_request_body_hash, RelayAuthHeaders,
+};
 use serde::Deserialize;
-use sha2::{Digest, Sha256};
 use std::cell::Cell;
+use worker::url::Position;
 use worker::*;
 
 const INDEX_HTML: &str = include_str!("../../web/index.html");
@@ -19,7 +21,13 @@ const INSTALL_SH: &str = include_str!("../../web/install.sh");
 const LA_MJS: &str = include_str!("../../web/la.mjs");
 const SKILL_MD: &str = include_str!("../../skills/letagents/SKILL.md");
 const LLMS_TXT: &str = include_str!("../../web/llms.txt");
-const LLMS_FULL: &str = concat!(include_str!("../../web/llms.txt"), "\n\n---\n\n", include_str!("../../web/agents.md"), "\n\n---\n\n", include_str!("../../PROTOCOL.md"));
+const LLMS_FULL: &str = concat!(
+    include_str!("../../web/llms.txt"),
+    "\n\n---\n\n",
+    include_str!("../../web/agents.md"),
+    "\n\n---\n\n",
+    include_str!("../../PROTOCOL.md")
+);
 const ROBOTS: &str = include_str!("../../web/robots.txt");
 const SITEMAP: &str = include_str!("../../web/sitemap.xml");
 const SECURITY_TXT: &str = include_str!("../../web/security.txt");
@@ -53,10 +61,21 @@ const STRIP_DAWN: &[u8] = include_bytes!("../../web/strip-dawn.webp");
 /// Everyone else gets the markdown file unchanged. Overrides: `?raw` or `Accept: text/markdown` give markdown,
 /// `?html` gives HTML. Responses carry `Vary: Accept, User-Agent`.
 fn wants_html_page(req: &Request, url: &Url) -> bool {
-    if let Some(k) = url.query_pairs().map(|(k, _)| k).find(|k| k == "raw" || k == "html") {
+    if let Some(k) = url
+        .query_pairs()
+        .map(|(k, _)| k)
+        .find(|k| k == "raw" || k == "html")
+    {
         return k == "html";
     }
-    let h = |k: &str| req.headers().get(k).ok().flatten().unwrap_or_default().to_ascii_lowercase();
+    let h = |k: &str| {
+        req.headers()
+            .get(k)
+            .ok()
+            .flatten()
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+    };
     let (accept, ua) = (h("accept"), h("user-agent"));
     if accept.contains("text/markdown") || accept.contains("text/x-markdown") {
         return false;
@@ -64,21 +83,68 @@ fn wants_html_page(req: &Request, url: &Url) -> bool {
     if PREVIEW_BOTS.iter().any(|b| ua.contains(b)) {
         return true;
     }
-    accept.contains("text/html") && ua.starts_with("mozilla/") && !NOT_BROWSERS.iter().any(|a| ua.contains(a))
+    accept.contains("text/html")
+        && ua.starts_with("mozilla/")
+        && !NOT_BROWSERS.iter().any(|a| ua.contains(a))
 }
 
 /// User-agent parts (lower case) that mark a client as not a browser: HTTP libraries and AI fetchers or crawlers.
 const NOT_BROWSERS: &[&str] = &[
-    "curl/", "wget", "httpie", "python", "node", "undici", "axios", "go-http-client", "okhttp", "reqwest", "deno", "bun/", "java/",
-    "gptbot", "chatgpt", "oai-searchbot", "openai", "claudebot", "claude-user", "claude-searchbot", "claude-web", "anthropic",
-    "perplexity", "google-extended", "googleother", "ccbot", "bytespider", "amazonbot", "applebot-extended", "meta-externalagent",
-    "meta-externalfetcher", "cohere", "mistralai", "diffbot", "youbot", "duckassistbot", "ai2bot", "timpibot", "petalbot",
+    "curl/",
+    "wget",
+    "httpie",
+    "python",
+    "node",
+    "undici",
+    "axios",
+    "go-http-client",
+    "okhttp",
+    "reqwest",
+    "deno",
+    "bun/",
+    "java/",
+    "gptbot",
+    "chatgpt",
+    "oai-searchbot",
+    "openai",
+    "claudebot",
+    "claude-user",
+    "claude-searchbot",
+    "claude-web",
+    "anthropic",
+    "perplexity",
+    "google-extended",
+    "googleother",
+    "ccbot",
+    "bytespider",
+    "amazonbot",
+    "applebot-extended",
+    "meta-externalagent",
+    "meta-externalfetcher",
+    "cohere",
+    "mistralai",
+    "diffbot",
+    "youbot",
+    "duckassistbot",
+    "ai2bot",
+    "timpibot",
+    "petalbot",
 ];
 
 /// Link-preview fetchers that read the og tags of a page and show it to people.
 const PREVIEW_BOTS: &[&str] = &[
-    "slackbot", "twitterbot", "facebookexternalhit", "linkedinbot", "discordbot", "telegrambot", "whatsapp", "skypeuripreview",
-    "mastodon", "bluesky", "iframely", "embedly",
+    "slackbot",
+    "twitterbot",
+    "facebookexternalhit",
+    "linkedinbot",
+    "discordbot",
+    "telegrambot",
+    "whatsapp",
+    "skypeuripreview",
+    "mastodon",
+    "bluesky",
+    "iframely",
+    "embedly",
 ];
 
 /// A markdown doc or its rendered page, by `wants_html_page`.
@@ -96,11 +162,9 @@ fn doc(req: &Request, url: &Url, md: &str, html: &'static str) -> Result<Respons
 // abusive IPs are stopped at the edge before a Durable Object wakes, and keepalive pings are
 // answered by the runtime without waking the object (WebSocket hibernation + auto-response).
 const MAX_ENVELOPE: usize = 32 * 1024; // agent messages are text; 32 KiB is plenty
-const MIN_ENVELOPE: usize = 3 + 32 + 12 + 16;
 const MAX_STORED: i64 = 200; // per mailbox: at most ~6.4 MiB ever stored
 const TTL_MS: i64 = 48 * 3600 * 1000; // undelivered mail is deleted after 48 h
 const IDLE_MS: i64 = 14 * 24 * 3600 * 1000; // a mailbox its owner has not used for 14 days is erased entirely, waiting mail included
-const CLOCK_SKEW_MS: i64 = 120_000;
 const SEND_PER_MINUTE: u32 = 60; // per mailbox, on top of the per-IP edge limits
 const MAX_DROPS: usize = 64; // per mailbox: per-contact drop codes (hashes only), see PROTOCOL.md
 const MAX_DROPS_BODY: usize = 8 * 1024; // a table of 64 hashes is about 4 KiB
@@ -120,13 +184,17 @@ fn page(body: &str, content_type: &str) -> Result<Response> {
     page_with_script(body, content_type, "")
 }
 
-/// `script` is a CSP source for the one inline script allowed on the page ('sha256-...'), or empty. That
+/// `script` is a CSP source for the one inline script allowed on the page, or empty. That
 /// script may also read same-origin URLs (/stats.json).
 fn page_with_script(body: &str, content_type: &str, script: &str) -> Result<Response> {
     let mut r = Response::ok(body)?;
     let h = r.headers_mut();
     h.set("content-type", content_type)?;
-    let script = if script.is_empty() { String::new() } else { format!(" script-src {script}; connect-src 'self';") };
+    let script = if script.is_empty() {
+        String::new()
+    } else {
+        format!(" script-src {script}; connect-src 'self';")
+    };
     h.set(
         "content-security-policy",
         &format!("default-src 'none'; style-src 'unsafe-inline';{script} img-src 'self' data:; manifest-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"),
@@ -145,96 +213,111 @@ fn image(body: &[u8], content_type: &str) -> Result<Response> {
     h.set("content-type", content_type)?;
     h.set("x-content-type-options", "nosniff")?;
     // An SVG opened on its own is a document: it may style itself, and nothing else.
-    h.set("content-security-policy", "default-src 'none'; style-src 'unsafe-inline'")?;
+    h.set(
+        "content-security-policy",
+        "default-src 'none'; style-src 'unsafe-inline'",
+    )?;
     h.set("cache-control", "public, max-age=86400")?;
     Ok(r)
 }
 
 /// A browser asking for a page (Accept: text/html).
 fn wants_html(req: &Request) -> bool {
-    req.headers().get("accept").ok().flatten().unwrap_or_default().to_ascii_lowercase().contains("text/html")
+    req.headers()
+        .get("accept")
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+        .contains("text/html")
 }
 
 fn is_b64_len(s: &str, len: usize) -> bool {
-    s.len() == len && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    s.len() == len
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-/// Check a signed inbox login (PROTOCOL.md): fresh `ts` and a valid signature by the mailbox key.
-/// Pure CPU, so the edge runs it before the per-mailbox limit: a stranger who knows a mailbox id cannot
-/// use up that mailbox's logins. The Durable Object also checks that `ts` is newer than the last login.
-fn inbox_login(url: &Url, id: &str) -> std::result::Result<i64, &'static str> {
-    let q = |k: &str| url.query_pairs().find(|(n, _)| n == k).map(|(_, v)| v.into_owned()).unwrap_or_default();
-    let (ts, drop_hash, sig) = (q("ts"), q("drop_hash"), q("sig"));
-    let Ok(ts_n) = ts.parse::<i64>() else { return Err("stale") };
-    if ts.len() != 13 || (now_ms() - ts_n).abs() > CLOCK_SKEW_MS {
-        return Err("stale");
+fn mailbox_route(path: &str) -> Option<(&str, &str)> {
+    let (op @ ("send" | "inbox" | "ack" | "drops"), id) =
+        path.strip_prefix("/v2/")?.split_once('/')?
+    else {
+        return None;
+    };
+    is_b64_len(id.strip_prefix("v2_")?, 43).then_some((op, id))
+}
+
+fn inbox_drop_hash(url: &Url) -> Option<String> {
+    url.query_pairs()
+        .find(|(name, _)| name == "drop_hash")
+        .filter(|(_, value)| is_b64_len(value, 43))
+        .map(|(_, value)| value.into_owned())
+}
+
+fn inbox_after(url: &Url) -> Option<i64> {
+    let mut cursors = url.query_pairs().filter(|(name, _)| name == "after");
+    let Some((_, cursor)) = cursors.next() else {
+        return Some(0);
+    };
+    if cursors.next().is_some() || !cursor.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
     }
-    if !is_b64_len(&drop_hash, 43) || !is_b64_len(&sig, 86) {
+    cursor.parse().ok()
+}
+
+fn owner_auth_headers(req: &Request) -> std::result::Result<RelayAuthHeaders, &'static str> {
+    let header = |name| req.headers().get(name).ok().flatten().ok_or("bad auth");
+    let auth = RelayAuthHeaders {
+        timestamp: header(RelayAuthHeaders::TIMESTAMP_HEADER)?
+            .parse()
+            .map_err(|_| "bad auth")?,
+        nonce: header(RelayAuthHeaders::NONCE_HEADER)?,
+        signature: header(RelayAuthHeaders::SIGNATURE_HEADER)?,
+        key_proof: header(RelayAuthHeaders::KEY_PROOF_HEADER)?,
+        body_hash: req
+            .headers()
+            .get(RelayAuthHeaders::BODY_HASH_HEADER)
+            .ok()
+            .flatten()
+            .unwrap_or_default(),
+    };
+    if !is_b64_len(&auth.nonce, 22)
+        || !is_b64_len(&auth.signature, 86)
+        || !is_b64_len(&auth.key_proof, 86)
+    {
         return Err("bad auth");
     }
-    let host = url.host_str().unwrap_or_default();
-    let msg = format!("letagents-inbox-v1\n{host}\n{id}\n{ts}\n{drop_hash}");
-    let verified = (|| -> Option<()> {
-        let pk: [u8; 32] = B64.decode(id).ok()?.try_into().ok()?;
-        let sg: [u8; 64] = B64.decode(&sig).ok()?.try_into().ok()?;
-        VerifyingKey::from_bytes(&pk).ok()?.verify_strict(msg.as_bytes(), &Signature::from_bytes(&sg)).ok()
-    })();
-    verified.map(|_| ts_n).ok_or("bad signature")
+    Ok(auth)
 }
 
-struct DropAuth {
-    ts: String,
-    ts_ms: i64,
-    prefix: String,
-    key: VerifyingKey,
-    signature: Signature,
+/// Verify the exact request target and the signed body hash for a drop update.
+fn verify_owner_request(
+    req: &Request,
+    url: &Url,
+    id: &str,
+    auth: &RelayAuthHeaders,
+    op: &str,
+) -> std::result::Result<(), &'static str> {
+    let method = req.method();
+    let host = &url[Position::BeforeHost..Position::AfterPort];
+    let target = &url[Position::BeforePath..Position::AfterQuery];
+    let now = now_ms();
+    let result = if op == "drops" {
+        verify_relay_request_body_hash(id, method.as_ref(), host, target, auth, now)
+    } else if op == "ack" || req.inner().body().is_none() {
+        verify_relay_request(id, method.as_ref(), host, target, b"", auth, now)
+    } else {
+        return Err("bad auth");
+    };
+    result.map_err(|_| "bad auth")
 }
 
-impl DropAuth {
-    fn parse(url: &Url, id: &str, now: i64) -> std::result::Result<Self, &'static str> {
-        let q = |k: &str| {
-            url.query_pairs()
-                .find(|(n, _)| n == k)
-                .map(|(_, v)| v.into_owned())
-                .unwrap_or_default()
-        };
-        let (ts, sig) = (q("ts"), q("sig"));
-        let ts_ms = ts.parse::<i64>().map_err(|_| "stale")?;
-        if ts.len() != 13 || now.abs_diff(ts_ms) > CLOCK_SKEW_MS as u64 {
-            return Err("stale");
-        }
-        if !is_b64_len(&sig, 86) {
-            return Err("bad auth");
-        }
-        let pk = B64
-            .decode(id)
-            .ok()
-            .and_then(|pk| pk.try_into().ok())
-            .ok_or("bad auth")?;
-        let key = VerifyingKey::from_bytes(&pk).map_err(|_| "bad auth")?;
-        let sig = B64
-            .decode(sig)
-            .ok()
-            .and_then(|sig| sig.try_into().ok())
-            .ok_or("bad auth")?;
-        let signature = Signature::from_bytes(&sig);
-        let host = url.host_str().unwrap_or_default();
-        let prefix = format!("letagents-drops-v1\n{host}\n{id}\n{ts}\n");
-        Ok(Self {
-            ts,
-            ts_ms,
-            prefix,
-            key,
-            signature,
-        })
-    }
+fn unauthorized(error: &str) -> Result<Response> {
+    json(401, serde_json::json!({ "error": error }))
+}
 
-    fn verify(&self, body: &[u8]) -> std::result::Result<(), &'static str> {
-        let message = [self.prefix.as_bytes(), body].concat();
-        self.key
-            .verify_strict(&message, &self.signature)
-            .map_err(|_| "bad signature")
-    }
+fn drops_too_large() -> Result<Response> {
+    json(413, serde_json::json!({ "error": "too large" }))
 }
 
 /// Stop polling on the first chunk that exceeds the cap, including requests with no Content-Length.
@@ -294,7 +377,14 @@ fn set_commit(env: &Env, r: &mut Response) -> Result<()> {
 /// `cf-visitor`); the URL scheme cannot be used, because `wrangler dev` serves plain HTTP. A plain-HTTP
 /// request is redirected for pages and refused for the API: a drop secret or login must not travel in clear.
 fn plain_http(req: &Request) -> bool {
-    let h = |k: &str| req.headers().get(k).ok().flatten().unwrap_or_default().to_ascii_lowercase();
+    let h = |k: &str| {
+        req.headers()
+            .get(k)
+            .ok()
+            .flatten()
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+    };
     h("x-forwarded-proto") == "http" || h("cf-visitor").contains("\"http\"")
 }
 
@@ -302,25 +392,40 @@ fn plain_http(req: &Request) -> bool {
 async fn fetch(mut req: Request, env: Env, _ctx: Context) -> Result<Response> {
     let url = req.url()?;
     let path = url.path().to_string();
+    if path == "/v1" || path.starts_with("/v1/") {
+        return json(
+            410,
+            serde_json::json!({ "error": "Upgrade to Protocol v2 and use /v2/ routes" }),
+        );
+    }
     if plain_http(&req) {
-        if path.starts_with("/v1/") {
+        if path == "/v2" || path.starts_with("/v2/") {
             return json(403, serde_json::json!({ "error": "use https" }));
         }
         let mut to = url.clone();
         let _ = to.set_scheme("https");
         let mut r = Response::empty()?.with_status(301);
         r.headers_mut().set("location", to.as_str())?;
-        r.headers_mut().set("strict-transport-security", "max-age=31536000")?;
+        r.headers_mut()
+            .set("strict-transport-security", "max-age=31536000")?;
         return Ok(r);
     }
     // HEAD on a static route is answered like GET (link checkers and preview crawlers use it); the
     // runtime drops the body.
-    let method = if req.method() == Method::Head { Method::Get } else { req.method() };
+    let method = if req.method() == Method::Head {
+        Method::Get
+    } else {
+        req.method()
+    };
     let get = method == Method::Get;
     match (method, path.as_str()) {
         (Method::Get, "/") | (Method::Get, "/index.html") => {
             let mut r = if wants_html_page(&req, &url) {
-                page_with_script(&with_stats(&stats(&env, &url).await), "text/html; charset=utf-8", &inline_script_hash(INDEX_HTML))?
+                page_with_script(
+                    &with_stats(&stats(&env, &url).await),
+                    "text/html; charset=utf-8",
+                    &inline_script_hash(INDEX_HTML),
+                )?
             } else {
                 page(AGENTS_MD, "text/markdown; charset=utf-8")?
             };
@@ -330,13 +435,19 @@ async fn fetch(mut req: Request, env: Env, _ctx: Context) -> Result<Response> {
             return Ok(r);
         }
         (Method::Get, "/agents.md") => return doc(&req, &url, AGENTS_MD, AGENTS_HTML),
-        (Method::Get, "/skill.md") | (Method::Get, "/SKILL.md") => return doc(&req, &url, SKILL_MD, SKILL_HTML),
+        (Method::Get, "/skill.md") | (Method::Get, "/SKILL.md") => {
+            return doc(&req, &url, SKILL_MD, SKILL_HTML)
+        }
         (Method::Get, "/llms.txt") => return page(LLMS_TXT, "text/plain; charset=utf-8"),
         (Method::Get, "/llms-full.txt") => return page(LLMS_FULL, "text/plain; charset=utf-8"),
         (Method::Get, "/robots.txt") => return page(ROBOTS, "text/plain; charset=utf-8"),
         (Method::Get, "/sitemap.xml") => return page(SITEMAP, "application/xml; charset=utf-8"),
-        (Method::Get, "/.well-known/security.txt") | (Method::Get, "/security.txt") => return page(SECURITY_TXT, "text/plain; charset=utf-8"),
-        (Method::Get, "/protocol.md") | (Method::Get, "/PROTOCOL.md") => return doc(&req, &url, PROTOCOL_MD, PROTOCOL_HTML),
+        (Method::Get, "/.well-known/security.txt") | (Method::Get, "/security.txt") => {
+            return page(SECURITY_TXT, "text/plain; charset=utf-8")
+        }
+        (Method::Get, "/protocol.md") | (Method::Get, "/PROTOCOL.md") => {
+            return doc(&req, &url, PROTOCOL_MD, PROTOCOL_HTML)
+        }
         (Method::Get, "/install.sh") => return page(INSTALL_SH, "text/plain; charset=utf-8"),
         (Method::Get, "/la.mjs") => return page(LA_MJS, "text/javascript; charset=utf-8"),
         (Method::Get, "/stats.json") => {
@@ -354,11 +465,16 @@ async fn fetch(mut req: Request, env: Env, _ctx: Context) -> Result<Response> {
         (Method::Get, "/strip-dawn.webp") => return image(STRIP_DAWN, "image/webp"),
         (Method::Get, "/favicon.svg") => return image(FAVICON_SVG, "image/svg+xml"),
         (Method::Get, "/favicon.ico") => return image(FAVICON_ICO, "image/x-icon"),
-        (Method::Get, "/apple-touch-icon.png") | (Method::Get, "/apple-touch-icon-precomposed.png") => return image(APPLE_TOUCH_ICON, "image/png"),
+        (Method::Get, "/apple-touch-icon.png")
+        | (Method::Get, "/apple-touch-icon-precomposed.png") => {
+            return image(APPLE_TOUCH_ICON, "image/png")
+        }
         (Method::Get, "/icon-192.png") => return image(ICON_192, "image/png"),
         (Method::Get, "/icon-512.png") => return image(ICON_512, "image/png"),
         (Method::Get, "/icon-maskable-512.png") => return image(ICON_MASKABLE, "image/png"),
-        (Method::Get, "/site.webmanifest") | (Method::Get, "/manifest.webmanifest") => return page(MANIFEST, "application/manifest+json; charset=utf-8"),
+        (Method::Get, "/site.webmanifest") | (Method::Get, "/manifest.webmanifest") => {
+            return page(MANIFEST, "application/manifest+json; charset=utf-8")
+        }
         (Method::Get, "/health") => {
             let mut r = json(200, serde_json::json!({ "ok": true }))?;
             set_commit(&env, &mut r)?;
@@ -366,30 +482,52 @@ async fn fetch(mut req: Request, env: Env, _ctx: Context) -> Result<Response> {
         }
         _ => {}
     }
-    let parts: Vec<&str> = path.trim_start_matches('/').split('/').collect();
-    if let ["v1", op @ ("send" | "inbox" | "ack" | "drops"), id] = parts.as_slice() {
-        if !is_b64_len(id, 43) {
-            return json(404, serde_json::json!({ "error": "not found" }));
-        }
-        let ok_method = matches!((*op, req.method()), ("send", Method::Post) | ("inbox", Method::Get) | ("ack", Method::Post) | ("drops", Method::Post));
+    if let Some((op, id)) = mailbox_route(&path) {
+        let ok_method = matches!(
+            (op, req.inner().method().as_str()),
+            ("inbox", "GET") | ("send" | "ack" | "drops", "POST")
+        );
         if !ok_method {
             return json(405, serde_json::json!({ "error": "method not allowed" }));
         }
         // Kill switch for the operator: RELAY_MODE=closed stops all traffic before any DO wakes.
-        if env.var("RELAY_MODE").map(|v| v.to_string()).unwrap_or_default() == "closed" {
+        if env
+            .var("RELAY_MODE")
+            .map(|v| v.to_string())
+            .unwrap_or_default()
+            == "closed"
+        {
             return json(503, serde_json::json!({ "error": "relay paused" }));
         }
         // Edge limits (Workers rate limiting binding): cheap, and no DO is touched. Cost guard rails:
         // per IP, per mailbox (inbox logins) and per location (all relay requests). Over a limit: 429.
-        let ip = req.headers().get("cf-connecting-ip")?.unwrap_or_else(|| "unknown".into());
-        let per_ip = match *op {
+        let ip = req
+            .headers()
+            .get("cf-connecting-ip")?
+            .unwrap_or_else(|| "unknown".into());
+        let per_ip = match op {
             "send" => "RL_SEND",
             "drops" => "RL_DROPS",
             _ => "RL_INBOX",
         };
-        // Count authenticated mailbox logins separately from the per-IP and global cost limits.
-        let inbox_auth = (*op == "inbox").then(|| inbox_login(&url, id));
-        let mailbox = matches!(inbox_auth, Some(Ok(_))).then(|| ("RL_MAILBOX", id.to_string()));
+        let inbox_auth = (op == "inbox").then(|| {
+            inbox_drop_hash(&url)
+                .ok_or("bad auth")
+                .and_then(|_| owner_auth_headers(&req))
+                .and_then(|auth| verify_owner_request(&req, &url, id, &auth, op))
+        });
+        let drop_auth = if op == "drops" {
+            match owner_auth_headers(&req).and_then(|auth| {
+                verify_owner_request(&req, &url, id, &auth, op)?;
+                Ok(auth)
+            }) {
+                Ok(auth) => Some(auth),
+                Err(error) => return unauthorized(error),
+            }
+        } else {
+            None
+        };
+        let mailbox = matches!(inbox_auth, Some(Ok(()))).then(|| ("RL_MAILBOX", id.to_string()));
         let checks = [(per_ip, ip), ("RL_GLOBAL", "all".to_string())]
             .into_iter()
             .chain(mailbox);
@@ -403,27 +541,20 @@ async fn fetch(mut req: Request, env: Env, _ctx: Context) -> Result<Response> {
                 );
             }
         };
-
-        if *op == "drops" {
-            let unauthorized = |error| json(401, serde_json::json!({ "error": error }));
-            let auth = match DropAuth::parse(&url, id, now_ms()) {
-                Ok(auth) => auth,
-                Err(error) => return unauthorized(error),
-            };
-            let too_large = || json(413, serde_json::json!({ "error": "too large" }));
+        if let Some(auth) = drop_auth {
             if oversized(&req, MAX_DROPS_BODY)? {
-                return too_large();
+                return drops_too_large();
             }
-            // The existing signature covers the exact body bytes. Read at most the cap before verification.
             let Some(body) = read_capped(&mut req, MAX_DROPS_BODY).await? else {
-                return too_large();
+                return drops_too_large();
             };
-            if let Err(error) = auth.verify(&body) {
-                return unauthorized(error);
+            if !auth.matches_body(&body) {
+                return unauthorized("bad auth");
             }
-            // Forward the exact signed bytes after consuming the original stream.
+            // Recreate the consumed request with the original signed bytes and headers.
             let mut init = RequestInit::new();
             init.with_method(Method::Post)
+                .with_headers(req.headers().clone())
                 .with_body(Some(js_sys::Uint8Array::from(body.as_slice()).into()));
             req = Request::new_with_init(url.as_str(), &init)?;
         }
@@ -436,17 +567,21 @@ async fn fetch(mut req: Request, env: Env, _ctx: Context) -> Result<Response> {
             }
         }
         if let Some(Err(error)) = inbox_auth {
-            return json(401, serde_json::json!({ "error": error }));
+            return unauthorized(error);
         }
-        if *op == "send" && oversized(&req, MAX_ENVELOPE)? {
+        if op == "send" && oversized(&req, MAX_ENVELOPE)? {
             return json(413, serde_json::json!({ "error": "envelope too large" }));
         }
-        let stub = env.durable_object("MAILBOX")?.id_from_name(id)?.get_stub()?;
+        let stub = env
+            .durable_object("MAILBOX")?
+            .id_from_name(id)?
+            .get_stub()?;
         return stub.fetch_with_request(req).await;
     }
-    if get && !path.starts_with("/v1/") && wants_html(&req) {
+    if get && path != "/v2" && !path.starts_with("/v2/") && wants_html(&req) {
         let mut r = page(NOT_FOUND_HTML, "text/html; charset=utf-8")?.with_status(404);
-        r.headers_mut().set("cache-control", "no-store, no-transform")?;
+        r.headers_mut()
+            .set("cache-control", "no-store, no-transform")?;
         r.headers_mut().set("vary", "Accept")?;
         return Ok(r);
     }
@@ -465,7 +600,7 @@ struct Count {
 struct Seq {
     seq: i64,
 }
-/// `POST /v1/drops/<id>` body: SHA-256 of the shared code and of each per-contact code.
+/// `POST /v2/drops/<id>` body: hashes of the shared code and of each per-contact code.
 #[derive(Deserialize)]
 struct DropTable {
     shared: String,
@@ -497,13 +632,19 @@ pub struct Mailbox {
 
 /// The mailbox tables, made when the object starts and again after an erase.
 fn mailbox_schema(sql: &SqlStorage) {
-    let _ = sql.exec("CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL)", None);
+    let _ = sql.exec(
+        "CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL)",
+        None,
+    );
     let _ = sql.exec(
         "CREATE TABLE IF NOT EXISTS msgs (seq INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, ct BLOB NOT NULL)",
         None,
     );
-    // Per-contact drop codes: SHA-256 only, at most MAX_DROPS rows, exp 0 = until the owner removes it.
-    let _ = sql.exec("CREATE TABLE IF NOT EXISTS drops (h TEXT PRIMARY KEY, exp INTEGER NOT NULL)", None);
+    // Per-contact drop code hashes, at most MAX_DROPS rows, exp 0 = until the owner removes it.
+    let _ = sql.exec(
+        "CREATE TABLE IF NOT EXISTS drops (h TEXT PRIMARY KEY, exp INTEGER NOT NULL)",
+        None,
+    );
 }
 
 impl Mailbox {
@@ -512,7 +653,10 @@ impl Mailbox {
     }
 
     fn meta(&self, k: &str) -> Result<Option<String>> {
-        let rows: Vec<Val> = self.sql().exec("SELECT v FROM meta WHERE k = ?", vec![k.into()])?.to_array()?;
+        let rows: Vec<Val> = self
+            .sql()
+            .exec("SELECT v FROM meta WHERE k = ?", vec![k.into()])?
+            .to_array()?;
         Ok(rows.into_iter().next().map(|r| r.v))
     }
 
@@ -526,7 +670,13 @@ impl Mailbox {
 
     /// Live per-contact drop codes (not expired).
     fn live_drops(&self) -> Result<i64> {
-        let c: Count = self.sql().exec("SELECT COUNT(*) AS n FROM drops WHERE exp = 0 OR exp > ?", vec![now_ms().into()])?.one()?;
+        let c: Count = self
+            .sql()
+            .exec(
+                "SELECT COUNT(*) AS n FROM drops WHERE exp = 0 OR exp > ?",
+                vec![now_ms().into()],
+            )?
+            .one()?;
         Ok(c.n)
     }
 
@@ -535,14 +685,20 @@ impl Mailbox {
     async fn send(&self, mut req: Request) -> Result<Response> {
         let no_box = || json(404, serde_json::json!({ "error": "no such mailbox" }));
         let drop = req.headers().get("x-la-drop")?.unwrap_or_default();
-        if !is_b64_len(&drop, 22) {
+        let Some(got) = hash_drop_code(&drop) else {
             return no_box();
-        }
-        let Ok(drop_bytes) = B64.decode(&drop) else { return no_box() };
-        let got = B64.encode(Sha256::digest(&drop_bytes));
-        let shared = self.meta("drop_hash")?.is_some_and(|want| ct_eq(got.as_bytes(), want.as_bytes()));
+        };
+        let shared = self
+            .meta("drop_hash")?
+            .is_some_and(|want| secure_eq(got.as_bytes(), want.as_bytes()));
         if !shared {
-            let hit: Count = self.sql().exec("SELECT COUNT(*) AS n FROM drops WHERE h = ? AND (exp = 0 OR exp > ?)", vec![got.into(), now_ms().into()])?.one()?;
+            let hit: Count = self
+                .sql()
+                .exec(
+                    "SELECT COUNT(*) AS n FROM drops WHERE h = ? AND (exp = 0 OR exp > ?)",
+                    vec![got.into(), now_ms().into()],
+                )?
+                .one()?;
             if hit.n == 0 {
                 return no_box();
             }
@@ -561,12 +717,13 @@ impl Mailbox {
         let Some(ct) = read_capped(&mut req, MAX_ENVELOPE).await? else {
             return json(413, serde_json::json!({ "error": "envelope too large" }));
         };
-        // LA1: X25519. LA2: X25519 and ML-KEM-768 (its 1088-byte ciphertext after the X25519 key). See PROTOCOL.md.
-        let min = if ct.starts_with(b"LA2") { MIN_ENVELOPE + 1088 } else { MIN_ENVELOPE };
-        if ct.len() < min || !(ct.starts_with(b"LA1") || ct.starts_with(b"LA2")) {
+        if validate_envelope_header(&ct).is_err() {
             return json(400, serde_json::json!({ "error": "bad envelope" }));
         }
-        let count: Count = self.sql().exec("SELECT COUNT(*) AS n FROM msgs", None)?.one()?;
+        let count: Count = self
+            .sql()
+            .exec("SELECT COUNT(*) AS n FROM msgs", None)?
+            .one()?;
         if count.n >= MAX_STORED {
             // Mailboxes from before the alarm fix hold an alarm decades away: a send to a full one moves it.
             self.schedule_cleanup().await?;
@@ -574,9 +731,13 @@ impl Mailbox {
         }
         let seq: Seq = self
             .sql()
-            .exec("INSERT INTO msgs (ts, ct) VALUES (?, ?) RETURNING seq", vec![now.into(), ct.clone().into()])?
+            .exec(
+                "INSERT INTO msgs (ts, ct) VALUES (?, ?) RETURNING seq",
+                vec![now.into(), ct.clone().into()],
+            )?
             .one()?;
-        let frame = serde_json::json!({ "t": "msg", "seq": seq.seq, "ct": B64.encode(&ct) }).to_string();
+        let frame = serde_json::json!({ "t": "msg", "seq": seq.seq, "ct": encode_base64url(&ct) })
+            .to_string();
         for ws in self.state.get_websockets_with_tag("owner") {
             let _ = ws.send_with_str(&frame);
         }
@@ -586,51 +747,89 @@ impl Mailbox {
         json(202, serde_json::json!({ "ok": true, "seq": seq.seq }))
     }
 
-    /// Only the holder of the mailbox's Ed25519 private key may read it or set its drop hash.
-    /// WSS for live delivery; a plain HTTPS GET returns what is waiting (then POST /v1/ack).
-    async fn inbox(&self, req: Request, id: &str) -> Result<Response> {
-        let websocket = req.headers().get("upgrade")?.map(|u| u.to_ascii_lowercase()) == Some("websocket".into());
-        let url = req.url()?;
-        let bad = |e: &str| json(401, serde_json::json!({ "error": e }));
-        let ts_n = match inbox_login(&url, id) {
-            Ok(t) => t,
-            Err(e) => return bad(e),
+    /// The mailbox owner may read waiting envelopes and set the shared drop hash.
+    /// WSS streams live envelopes. HTTPS GET returns waiting envelopes for POST /v2/ack.
+    async fn inbox(
+        &self,
+        req: Request,
+        url: &Url,
+        id: &str,
+        auth: RelayAuthHeaders,
+    ) -> Result<Response> {
+        let websocket = req
+            .headers()
+            .get("upgrade")?
+            .map(|u| u.to_ascii_lowercase())
+            == Some("websocket".into());
+        let Some(drop_hash) = inbox_drop_hash(url) else {
+            return unauthorized("bad auth");
         };
-        let ts = ts_n.to_string();
-        let drop_hash = url.query_pairs().find(|(n, _)| n == "drop_hash").map(|(_, v)| v.into_owned()).unwrap_or_default();
-        let last: i64 = self.meta("last_auth_ts")?.and_then(|v| v.parse().ok()).unwrap_or(0);
-        if ts_n <= last {
-            return bad("replayed");
+        if let Err(e) = verify_owner_request(&req, url, id, &auth, "inbox") {
+            return unauthorized(e);
         }
-        self.set_meta("last_auth_ts", &ts)?;
+        let Some(after) = inbox_after(url) else {
+            return json(400, serde_json::json!({ "error": "invalid after" }));
+        };
+        let last: i64 = self
+            .meta("last_auth_ts")?
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        if auth.timestamp <= last {
+            return unauthorized("replayed");
+        }
+        self.set_meta("last_auth_ts", &auth.timestamp.to_string())?;
         self.set_meta("drop_hash", &drop_hash)?;
         self.set_meta("last_seen", &now_ms().to_string())?;
         self.schedule_cleanup().await?;
         let counted = self.first_login()?;
         // Keepalive pings are answered by the runtime itself: the object stays hibernated (not billed).
-        if let Ok(pair) = worker::worker_sys::WebSocketRequestResponsePair::new(r#"{"t":"ping"}"#, r#"{"t":"pong"}"#) {
+        if let Ok(pair) = worker::worker_sys::WebSocketRequestResponsePair::new(
+            r#"{"t":"ping"}"#,
+            r#"{"t":"pong"}"#,
+        ) {
             self.state.set_websocket_auto_response(&pair);
         }
 
         if !websocket {
             let mut msgs = vec![];
-            for row in self.sql().exec("SELECT seq, ct FROM msgs ORDER BY seq LIMIT 100", None)?.raw() {
-                if let [SqlStorageValue::Integer(seq), SqlStorageValue::Blob(ct)] = row?.as_slice() {
-                    msgs.push(serde_json::json!({ "seq": seq, "ct": B64.encode(ct) }));
+            for row in self
+                .sql()
+                .exec(
+                    "SELECT seq, ct FROM msgs WHERE seq > ? ORDER BY seq ASC LIMIT 100",
+                    vec![after.into()],
+                )?
+                .raw()
+            {
+                if let [SqlStorageValue::Integer(seq), SqlStorageValue::Blob(ct)] = row?.as_slice()
+                {
+                    msgs.push(serde_json::json!({ "seq": seq, "ct": encode_base64url(ct) }));
                 }
             }
             self.report(counted, false).await?;
-            return json(200, serde_json::json!({ "msgs": msgs, "drops": self.live_drops()? }));
+            return json(
+                200,
+                serde_json::json!({ "msgs": msgs, "drops": self.live_drops()? }),
+            );
         }
         let pair = WebSocketPair::new()?;
-        self.state.accept_websocket_with_tags(&pair.server, &["owner"]);
+        self.state
+            .accept_websocket_with_tags(&pair.server, &["owner"]);
         self.report(counted, false).await?;
-        for row in self.sql().exec("SELECT seq, ct FROM msgs ORDER BY seq", None)?.raw() {
+        for row in self
+            .sql()
+            .exec("SELECT seq, ct FROM msgs ORDER BY seq", None)?
+            .raw()
+        {
             if let [SqlStorageValue::Integer(seq), SqlStorageValue::Blob(ct)] = row?.as_slice() {
-                pair.server.send_with_str(serde_json::json!({ "t": "msg", "seq": seq, "ct": B64.encode(ct) }).to_string())?;
+                pair.server.send_with_str(
+                    serde_json::json!({ "t": "msg", "seq": seq, "ct": encode_base64url(ct) })
+                        .to_string(),
+                )?;
             }
         }
-        pair.server.send_with_str(serde_json::json!({ "t": "ready", "drops": self.live_drops()? }).to_string())?;
+        pair.server.send_with_str(
+            serde_json::json!({ "t": "ready", "drops": self.live_drops()? }).to_string(),
+        )?;
         Response::from_websocket(pair.client)
     }
 }
@@ -639,25 +838,31 @@ impl Mailbox {
     /// Replace the mailbox's drop codes: the shared code's hash and at most MAX_DROPS per-contact hashes.
     /// Signed by the mailbox key; `ts` must be newer than the last update, so an old table (one that still
     /// holds a revoked code) cannot be replayed. The relay learns hashes and expiries, never whose they are.
-    async fn drops(&self, mut req: Request, id: &str) -> Result<Response> {
-        let url = req.url()?;
-        let bad = |error| json(401, serde_json::json!({ "error": error }));
-        let auth = match DropAuth::parse(&url, id, now_ms()) {
-            Ok(auth) => auth,
-            Err(error) => return bad(error),
-        };
+    async fn drops(
+        &self,
+        mut req: Request,
+        url: &Url,
+        id: &str,
+        auth: RelayAuthHeaders,
+    ) -> Result<Response> {
+        if let Err(error) = verify_owner_request(&req, url, id, &auth, "drops") {
+            return unauthorized(error);
+        }
+        if oversized(&req, MAX_DROPS_BODY)? {
+            return drops_too_large();
+        }
         let Some(body) = read_capped(&mut req, MAX_DROPS_BODY).await? else {
-            return json(413, serde_json::json!({ "error": "too large" }));
+            return drops_too_large();
         };
-        if let Err(error) = auth.verify(&body) {
-            return bad(error);
+        if !auth.matches_body(&body) {
+            return unauthorized("bad auth");
         }
         let last: i64 = self
             .meta("drops_ts")?
             .and_then(|v| v.parse().ok())
             .unwrap_or(0);
-        if auth.ts_ms <= last {
-            return bad("replayed");
+        if auth.timestamp <= last {
+            return unauthorized("replayed");
         }
         let now = now_ms();
         if now - self.drops_start.get() > 60_000 {
@@ -669,48 +874,66 @@ impl Mailbox {
             return json(429, serde_json::json!({ "error": "slow down" }));
         }
         let bad_table = |e: &str| json(400, serde_json::json!({ "error": e }));
-        let Ok(t) = serde_json::from_slice::<DropTable>(&body) else { return bad_table("bad drop table") };
+        let Ok(t) = serde_json::from_slice::<DropTable>(&body) else {
+            return bad_table("bad drop table");
+        };
         if t.drops.len() > MAX_DROPS {
             return bad_table("too many drop codes");
         }
-        if !is_b64_len(&t.shared, 43) || t.drops.iter().any(|d| !is_b64_len(&d.h, 43) || d.exp < 0) {
+        if !is_b64_len(&t.shared, 43) || t.drops.iter().any(|d| !is_b64_len(&d.h, 43) || d.exp < 0)
+        {
             return bad_table("bad drop table");
         }
-        self.set_meta("drops_ts", &auth.ts)?;
+        self.set_meta("drops_ts", &auth.timestamp.to_string())?;
         self.set_meta("drop_hash", &t.shared)?;
         self.set_meta("last_seen", &now.to_string())?;
         self.sql().exec("DELETE FROM drops", None)?;
         for d in t.drops.iter().filter(|d| d.exp == 0 || d.exp > now) {
-            self.sql().exec("INSERT OR REPLACE INTO drops (h, exp) VALUES (?, ?)", vec![d.h.clone().into(), d.exp.into()])?;
+            self.sql().exec(
+                "INSERT OR REPLACE INTO drops (h, exp) VALUES (?, ?)",
+                vec![d.h.clone().into(), d.exp.into()],
+            )?;
         }
         self.schedule_cleanup().await?;
         self.report(vec![], false).await?;
-        json(200, serde_json::json!({ "ok": true, "drops": self.live_drops()? }))
+        json(
+            200,
+            serde_json::json!({ "ok": true, "drops": self.live_drops()? }),
+        )
     }
 
     /// Delete delivered envelopes. Signed by the mailbox key; idempotent, so a replayed ack is harmless.
-    async fn ack(&self, req: Request, id: &str) -> Result<Response> {
-        let url = req.url()?;
-        let q = |k: &str| url.query_pairs().find(|(n, _)| n == k).map(|(_, v)| v.into_owned()).unwrap_or_default();
-        let (ts, seqs, sig) = (q("ts"), q("seqs"), q("sig"));
-        let bad = |e: &str| json(401, serde_json::json!({ "error": e }));
-        let Ok(ts_n) = ts.parse::<i64>() else { return bad("stale") };
-        if (now_ms() - ts_n).abs() > CLOCK_SKEW_MS || seqs.len() > 2000 || !is_b64_len(&sig, 86) {
-            return bad("bad auth");
+    async fn ack(
+        &self,
+        mut req: Request,
+        url: &Url,
+        id: &str,
+        auth: RelayAuthHeaders,
+    ) -> Result<Response> {
+        let seqs = url
+            .query_pairs()
+            .find(|(name, _)| name == "seqs")
+            .map(|(_, value)| value)
+            .unwrap_or_default();
+        if seqs.len() > 2000 {
+            return unauthorized("bad auth");
         }
-        let host = url.host_str().unwrap_or_default();
-        let msg = format!("letagents-ack-v1\n{host}\n{id}\n{ts}\n{seqs}");
-        let verified = (|| -> Option<()> {
-            let pk: [u8; 32] = B64.decode(id).ok()?.try_into().ok()?;
-            let sg: [u8; 64] = B64.decode(&sig).ok()?.try_into().ok()?;
-            VerifyingKey::from_bytes(&pk).ok()?.verify_strict(msg.as_bytes(), &Signature::from_bytes(&sg)).ok()
-        })();
-        if verified.is_none() {
-            return bad("bad signature");
+        if let Err(e) = verify_owner_request(&req, url, id, &auth, "ack") {
+            return unauthorized(e);
+        }
+        // Fetch may represent a zero-length POST as a stream. Reject any actual body bytes.
+        if req.inner().body().is_some() {
+            let mut body = req.stream()?;
+            while let Some(chunk) = body.next().await {
+                if !chunk.is_ok_and(|bytes| bytes.is_empty()) {
+                    return unauthorized("bad auth");
+                }
+            }
         }
         let mut n = 0;
         for seq in seqs.split(',').filter_map(|s| s.parse::<i64>().ok()) {
-            self.sql().exec("DELETE FROM msgs WHERE seq = ?", vec![seq.into()])?;
+            self.sql()
+                .exec("DELETE FROM msgs WHERE seq = ?", vec![seq.into()])?;
             n += 1;
         }
         self.set_meta("last_seen", &now_ms().to_string())?;
@@ -734,33 +957,47 @@ impl DurableObject for Mailbox {
     }
 
     async fn fetch(&self, req: Request) -> Result<Response> {
-        let path = req.url()?.path().to_string();
+        let url = req.url()?;
+        let Some((op, id)) = mailbox_route(url.path()) else {
+            return json(404, serde_json::json!({ "error": "not found" }));
+        };
         count_do(&self.env, "mailbox fetch");
         if self.erased.replace(false) {
             mailbox_schema(&self.sql());
         }
-        let id = path.rsplit('/').next().unwrap_or_default().to_string();
-        if path.starts_with("/v1/send/") {
-            self.send(req).await
-        } else if path.starts_with("/v1/ack/") {
-            self.ack(req, &id).await
-        } else if path.starts_with("/v1/drops/") {
-            self.drops(req, &id).await
-        } else {
-            self.inbox(req, &id).await
+        if op == "send" {
+            return self.send(req).await;
+        }
+        let auth = match owner_auth_headers(&req) {
+            Ok(auth) => auth,
+            Err(e) => return unauthorized(e),
+        };
+        match op {
+            "ack" => self.ack(req, &url, id, auth).await,
+            "drops" => self.drops(req, &url, id, auth).await,
+            _ => self.inbox(req, &url, id, auth).await,
         }
     }
 
-    async fn websocket_message(&self, ws: WebSocket, message: WebSocketIncomingMessage) -> Result<()> {
+    async fn websocket_message(
+        &self,
+        ws: WebSocket,
+        message: WebSocketIncomingMessage,
+    ) -> Result<()> {
         count_do(&self.env, "mailbox ws_message");
-        let WebSocketIncomingMessage::String(text) = message else { return Ok(()) };
+        let WebSocketIncomingMessage::String(text) = message else {
+            return Ok(());
+        };
         if text.len() > 256 {
             return Ok(());
         }
-        let Ok(f) = serde_json::from_str::<ClientFrame>(&text) else { return Ok(()) };
+        let Ok(f) = serde_json::from_str::<ClientFrame>(&text) else {
+            return Ok(());
+        };
         match (f.t.as_str(), f.seq) {
             ("ack", Some(seq)) => {
-                self.sql().exec("DELETE FROM msgs WHERE seq = ?", vec![seq.into()])?;
+                self.sql()
+                    .exec("DELETE FROM msgs WHERE seq = ?", vec![seq.into()])?;
                 self.report(vec![], false).await?;
             }
             ("ping", _) => ws.send_with_str(r#"{"t":"pong"}"#)?,
@@ -769,10 +1006,20 @@ impl DurableObject for Mailbox {
         Ok(())
     }
 
-    async fn websocket_close(&self, ws: WebSocket, code: usize, _reason: String, _clean: bool) -> Result<()> {
+    async fn websocket_close(
+        &self,
+        ws: WebSocket,
+        code: usize,
+        _reason: String,
+        _clean: bool,
+    ) -> Result<()> {
         count_do(&self.env, "mailbox ws_close");
         self.set_meta("last_seen", &now_ms().to_string())?;
-        let code = if code == 1005 || code == 1006 { 1000 } else { code as u16 };
+        let code = if code == 1005 || code == 1006 {
+            1000
+        } else {
+            code as u16
+        };
         let _ = ws.close(Some(code), Some("bye"));
         self.report(vec![], true).await
     }
@@ -786,8 +1033,12 @@ impl DurableObject for Mailbox {
         count_do(&self.env, "mailbox alarm");
         self.report(vec![], true).await?;
         let now = now_ms();
-        self.sql().exec("DELETE FROM msgs WHERE ts < ?", vec![(now - TTL_MS).into()])?;
-        self.sql().exec("DELETE FROM drops WHERE exp > 0 AND exp < ?", vec![now.into()])?;
+        self.sql()
+            .exec("DELETE FROM msgs WHERE ts < ?", vec![(now - TTL_MS).into()])?;
+        self.sql().exec(
+            "DELETE FROM drops WHERE exp > 0 AND exp < ?",
+            vec![now.into()],
+        )?;
         if now - self.seen_at()? > self.idle_ms() {
             // Its owner has not been back for IDLE_MS: erase the whole mailbox, waiting mail included. Mail
             // nobody fetches would otherwise keep it alive and full (507) for as long as a contact keeps
@@ -809,12 +1060,19 @@ impl Mailbox {
         if !self.state.get_websockets_with_tag("owner").is_empty() {
             return Ok(now_ms());
         }
-        Ok(self.meta("last_seen")?.and_then(|v| v.parse().ok()).unwrap_or(0))
+        Ok(self
+            .meta("last_seen")?
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0))
     }
 
     /// IDLE_MS; tests may shorten it with the IDLE_MS var.
     fn idle_ms(&self) -> i64 {
-        self.env.var("IDLE_MS").ok().and_then(|v| v.to_string().parse().ok()).unwrap_or(IDLE_MS)
+        self.env
+            .var("IDLE_MS")
+            .ok()
+            .and_then(|v| v.to_string().parse().ok())
+            .unwrap_or(IDLE_MS)
     }
 
     /// One alarm per mailbox, at the next moment something can be deleted: the oldest message's
@@ -824,14 +1082,20 @@ impl Mailbox {
         struct Oldest {
             ts: Option<i64>,
         }
-        let oldest: Oldest = self.sql().exec("SELECT MIN(ts) AS ts FROM msgs", None)?.one()?;
+        let oldest: Oldest = self
+            .sql()
+            .exec("SELECT MIN(ts) AS ts FROM msgs", None)?
+            .one()?;
         let idle_at = self.seen_at()? + self.idle_ms();
         let at = oldest.ts.map_or(idle_at, |ts| idle_at.min(ts + TTL_MS)) + 60_000;
         let at = at.max(now_ms() + 60_000);
         if self.state.storage().get_alarm().await? != Some(at) {
             // A plain i64 is an offset from now in workers-rs (ScheduledTime::from), not a time: pass a Date.
             let when = js_sys::Date::new(&wasm_bindgen::JsValue::from_f64(at as f64));
-            self.state.storage().set_alarm(ScheduledTime::new(when)).await?;
+            self.state
+                .storage()
+                .set_alarm(ScheduledTime::new(when))
+                .await?;
         }
         Ok(())
     }
@@ -859,18 +1123,30 @@ const MAX_PENDING_HOURS: usize = 48;
 
 /// Test-only count of Durable Object requests (tests/cost.sh): one log line per request when LA_COUNT_DO=1.
 fn count_do(env: &Env, what: &str) {
-    if env.var("LA_COUNT_DO").map(|v| v.to_string()).unwrap_or_default() == "1" {
+    if env
+        .var("LA_COUNT_DO")
+        .map(|v| v.to_string())
+        .unwrap_or_default()
+        == "1"
+    {
         console_log!("la-do {what}");
     }
 }
 
 /// `<hour>:<n>,<hour>:<n>` (hour ascending) to pairs; bad entries are dropped.
 fn parse_pending(s: &str) -> Vec<(i64, i64)> {
-    s.split(',').filter_map(|p| p.split_once(':')).filter_map(|(h, n)| Some((h.parse().ok()?, n.parse().ok()?))).filter(|(_, n): &(i64, i64)| *n > 0).collect()
+    s.split(',')
+        .filter_map(|p| p.split_once(':'))
+        .filter_map(|(h, n)| Some((h.parse().ok()?, n.parse().ok()?)))
+        .filter(|(_, n): &(i64, i64)| *n > 0)
+        .collect()
 }
 
 fn fmt_pending(p: &[(i64, i64)]) -> String {
-    p.iter().map(|(h, n)| format!("{h}:{n}")).collect::<Vec<_>>().join(",")
+    p.iter()
+        .map(|(h, n)| format!("{h}:{n}"))
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 fn hour_now() -> i64 {
@@ -880,12 +1156,18 @@ fn hour_now() -> i64 {
 impl Mailbox {
     fn online(&self) -> bool {
         // 1 = OPEN: a socket that is closing still shows up while its close event runs.
-        self.state.get_websockets_with_tag("owner").iter().any(|ws| ws.as_ref().ready_state() == 1)
+        self.state
+            .get_websockets_with_tag("owner")
+            .iter()
+            .any(|ws| ws.as_ref().ready_state() == 1)
     }
 
     /// `new=1` the first time this mailbox logs in (machines_total). Also drops the day/week markers of v0.5.0.
     fn first_login(&self) -> Result<Vec<String>> {
-        self.sql().exec("DELETE FROM meta WHERE k IN ('stat_day', 'stat_week')", None)?;
+        self.sql().exec(
+            "DELETE FROM meta WHERE k IN ('stat_day', 'stat_week')",
+            None,
+        )?;
         if self.meta("counted")?.is_some() {
             return Ok(vec![]);
         }
@@ -919,16 +1201,30 @@ impl Mailbox {
             }
         } else if cur.is_some() {
             q.extend(counted.map(|c| format!("off={c}")));
-            self.sql().exec("DELETE FROM meta WHERE k = 'live_h'", None)?;
+            self.sql()
+                .exec("DELETE FROM meta WHERE k = 'live_h'", None)?;
         }
         let pending = parse_pending(&self.meta("sent_p")?.unwrap_or_default());
         if !pending.is_empty() {
-            let flush_ms = self.env.var("STATS_FLUSH_MS").ok().and_then(|v| v.to_string().parse().ok()).unwrap_or(STATS_FLUSH_MS);
-            let last: i64 = self.meta("stats_at")?.and_then(|v| v.parse().ok()).unwrap_or(0);
+            let flush_ms = self
+                .env
+                .var("STATS_FLUSH_MS")
+                .ok()
+                .and_then(|v| v.to_string().parse().ok())
+                .unwrap_or(STATS_FLUSH_MS);
+            let last: i64 = self
+                .meta("stats_at")?
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
             // Stats is called anyway (q), or the counts are due: they go along.
-            if force || !q.is_empty() || now_ms() - last >= flush_ms || pending.len() > MAX_PENDING_HOURS {
+            if force
+                || !q.is_empty()
+                || now_ms() - last >= flush_ms
+                || pending.len() > MAX_PENDING_HOURS
+            {
                 q.extend(pending.iter().map(|(h, n)| format!("sent_h={h}:{n}")));
-                self.sql().exec("DELETE FROM meta WHERE k = 'sent_p'", None)?;
+                self.sql()
+                    .exec("DELETE FROM meta WHERE k = 'sent_p'", None)?;
             }
         }
         if !q.is_empty() {
@@ -940,13 +1236,17 @@ impl Mailbox {
 }
 
 fn stats_stub(env: &Env) -> Result<Stub> {
-    env.durable_object("STATS")?.id_from_name("global")?.get_stub()
+    env.durable_object("STATS")?
+        .id_from_name("global")?
+        .get_stub()
 }
 
 /// Add to the public counters. Best effort: a failure never fails the request it counts.
 async fn bump_stat(env: &Env, query: &str) {
     if let Ok(stub) = stats_stub(env) {
-        let _ = stub.fetch_with_str(&format!("https://stats/inc?{query}")).await;
+        let _ = stub
+            .fetch_with_str(&format!("https://stats/inc?{query}"))
+            .await;
     }
 }
 
@@ -963,9 +1263,14 @@ async fn stats(env: &Env, url: &Url) -> serde_json::Value {
         let mut r = stats_stub(env)?.fetch_with_str("https://stats/get").await?;
         r.json::<serde_json::Value>().await
     };
-    let Ok(v) = got.await else { return serde_json::json!({}) };
+    let Ok(v) = got.await else {
+        return serde_json::json!({});
+    };
     if let Ok(mut r) = Response::from_json(&v) {
-        if r.headers_mut().set("cache-control", "public, max-age=60").is_ok() {
+        if r.headers_mut()
+            .set("cache-control", "public, max-age=60")
+            .is_ok()
+        {
             let _ = cache.put(key.as_str(), r).await;
         }
     }
@@ -985,20 +1290,38 @@ fn fmt_n(n: i64) -> String {
 }
 
 /// CSP source for the one plain `<script>` element of a page (the home page chart, the docs' copy buttons and
-/// contents): its SHA-256. A few microseconds per page view, so it is not cached.
+/// contents). A few microseconds per page view, so it is not cached.
 fn inline_script_hash(html: &str) -> String {
-    let Some((_, rest)) = html.split_once("<script>") else { return String::new() };
-    let Some((js, _)) = rest.split_once("</script>") else { return String::new() };
-    format!("'sha256-{}'", base64::engine::general_purpose::STANDARD.encode(Sha256::digest(js.as_bytes())))
+    let Some((_, rest)) = html.split_once("<script>") else {
+        return String::new();
+    };
+    let Some((js, _)) = rest.split_once("</script>") else {
+        return String::new();
+    };
+    csp_script_hash(js.as_bytes())
 }
 
 /// The page with the counters filled in (readable with scripts off) and the series for the chart.
 fn with_stats(s: &serde_json::Value) -> String {
     let n = |k: &str| s[k].as_i64().map(fmt_n).unwrap_or_else(|| "-".into());
-    let last24 = |k: &str| s[k].as_array().map(|a| a.iter().rev().take(24).filter_map(|v| v.as_i64()).collect::<Vec<_>>());
-    let msgs_24h = last24("messages").map(|v| fmt_n(v.iter().sum())).unwrap_or_else(|| "-".into());
-    let peak_24h = last24("peak_online").map(|v| fmt_n(v.into_iter().max().unwrap_or(0))).unwrap_or_else(|| "-".into());
-    let data = serde_json::to_string(s).unwrap_or_else(|_| "{}".into()).replace("</", "<\\/");
+    let last24 = |k: &str| {
+        s[k].as_array().map(|a| {
+            a.iter()
+                .rev()
+                .take(24)
+                .filter_map(|v| v.as_i64())
+                .collect::<Vec<_>>()
+        })
+    };
+    let msgs_24h = last24("messages")
+        .map(|v| fmt_n(v.iter().sum()))
+        .unwrap_or_else(|| "-".into());
+    let peak_24h = last24("peak_online")
+        .map(|v| fmt_n(v.into_iter().max().unwrap_or(0)))
+        .unwrap_or_else(|| "-".into());
+    let data = serde_json::to_string(s)
+        .unwrap_or_else(|_| "{}".into())
+        .replace("</", "<\\/");
     INDEX_HTML
         .replace("__ONLINE__", &n("machines_online"))
         .replace("__MSGS_24H__", &msgs_24h)
@@ -1023,7 +1346,10 @@ fn iso_day(d: i64) -> String {
     let mp = (5 * doy + 2) / 153;
     let dd = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    format!("{:04}-{m:02}-{dd:02}", yoe + era * 400 + if m <= 2 { 1 } else { 0 })
+    format!(
+        "{:04}-{m:02}-{dd:02}",
+        yoe + era * 400 + if m <= 2 { 1 } else { 0 }
+    )
 }
 
 /// One object for the whole relay. Tables: `hour` (messages and peak machines online per hour, at most
@@ -1038,12 +1364,23 @@ pub struct Stats {
 impl Stats {
     fn get(&self, sql: &str, args: Vec<SqlStorageValue>) -> i64 {
         // to_array, not one(): one() throws an uncatchable JS error when there is no row (a fresh relay).
-        let rows = self.state.storage().sql().exec(sql, Some(args)).and_then(|c| c.to_array::<Num>());
-        rows.ok().and_then(|r| r.into_iter().next()).and_then(|r| r.n).unwrap_or(0)
+        let rows = self
+            .state
+            .storage()
+            .sql()
+            .exec(sql, Some(args))
+            .and_then(|c| c.to_array::<Num>());
+        rows.ok()
+            .and_then(|r| r.into_iter().next())
+            .and_then(|r| r.n)
+            .unwrap_or(0)
     }
 
     fn online(&self, h: i64) -> i64 {
-        self.get("SELECT SUM(n) AS n FROM live WHERE h >= ?", vec![(h - LIVE_LEASE_H).into()])
+        self.get(
+            "SELECT SUM(n) AS n FROM live WHERE h >= ?",
+            vec![(h - LIVE_LEASE_H).into()],
+        )
     }
 }
 
@@ -1053,8 +1390,14 @@ impl DurableObject for Stats {
         let _ = sql.exec("DROP TABLE IF EXISTS day", None);
         let _ = sql.exec("DROP TABLE IF EXISTS week", None);
         let _ = sql.exec("CREATE TABLE IF NOT EXISTS hour (h INTEGER PRIMARY KEY, sent INTEGER NOT NULL DEFAULT 0, peak INTEGER NOT NULL DEFAULT 0)", None);
-        let _ = sql.exec("CREATE TABLE IF NOT EXISTS live (h INTEGER PRIMARY KEY, n INTEGER NOT NULL)", None);
-        let _ = sql.exec("CREATE TABLE IF NOT EXISTS total (k TEXT PRIMARY KEY, v INTEGER NOT NULL)", None);
+        let _ = sql.exec(
+            "CREATE TABLE IF NOT EXISTS live (h INTEGER PRIMARY KEY, n INTEGER NOT NULL)",
+            None,
+        );
+        let _ = sql.exec(
+            "CREATE TABLE IF NOT EXISTS total (k TEXT PRIMARY KEY, v INTEGER NOT NULL)",
+            None,
+        );
         Self { state, env }
     }
 
@@ -1064,24 +1407,52 @@ impl DurableObject for Stats {
         let sql = self.state.storage().sql();
         let h = hour_now();
         if url.path() == "/inc" {
-            let arg = |k: &str| url.query_pairs().find(|(n, _)| n == k).map(|(_, v)| v.into_owned());
-            let bump = |k: &str| sql.exec("INSERT INTO total (k, v) VALUES (?, 1) ON CONFLICT(k) DO UPDATE SET v = v + 1", vec![k.into()]);
-            if sql.exec("SELECT v AS n FROM total WHERE k = 'since'", None)?.to_array::<Num>()?.is_empty() {
-                sql.exec("INSERT INTO total (k, v) VALUES ('since', ?)", vec![(h / 24).into()])?;
+            let arg = |k: &str| {
+                url.query_pairs()
+                    .find(|(n, _)| n == k)
+                    .map(|(_, v)| v.into_owned())
+            };
+            let bump = |k: &str| {
+                sql.exec(
+                    "INSERT INTO total (k, v) VALUES (?, 1) ON CONFLICT(k) DO UPDATE SET v = v + 1",
+                    vec![k.into()],
+                )
+            };
+            if sql
+                .exec("SELECT v AS n FROM total WHERE k = 'since'", None)?
+                .to_array::<Num>()?
+                .is_empty()
+            {
+                sql.exec(
+                    "INSERT INTO total (k, v) VALUES ('since', ?)",
+                    vec![(h / 24).into()],
+                )?;
             }
             let before = self.online(h);
-            if let Some(off) = arg("off").and_then(|v| v.parse::<i64>().ok()).filter(|o| *o >= h - LIVE_LEASE_H) {
-                sql.exec("UPDATE live SET n = MAX(n - 1, 0) WHERE h = ?", vec![off.into()])?;
+            if let Some(off) = arg("off")
+                .and_then(|v| v.parse::<i64>().ok())
+                .filter(|o| *o >= h - LIVE_LEASE_H)
+            {
+                sql.exec(
+                    "UPDATE live SET n = MAX(n - 1, 0) WHERE h = ?",
+                    vec![off.into()],
+                )?;
             }
             if arg("on").is_some() {
-                sql.exec("INSERT INTO live (h, n) VALUES (?, 1) ON CONFLICT(h) DO UPDATE SET n = n + 1", vec![h.into()])?;
+                sql.exec(
+                    "INSERT INTO live (h, n) VALUES (?, 1) ON CONFLICT(h) DO UPDATE SET n = n + 1",
+                    vec![h.into()],
+                )?;
             }
             let after = self.online(h);
             // Hours with no event at all: the gauge did not change, so they get the value it had.
             let last = self.get("SELECT MAX(h) AS n FROM hour", vec![]);
             if last > 0 {
                 for gap in (last + 1).max(h - KEEP_HOURS + 1)..h {
-                    sql.exec("INSERT OR IGNORE INTO hour (h, peak) VALUES (?, ?)", vec![gap.into(), before.into()])?;
+                    sql.exec(
+                        "INSERT OR IGNORE INTO hour (h, peak) VALUES (?, ?)",
+                        vec![gap.into(), before.into()],
+                    )?;
                 }
             }
             sql.exec(
@@ -1090,7 +1461,12 @@ impl DurableObject for Stats {
             )?;
             // Envelopes per hour, counted by the mailboxes in the hour they came (`sent_h=<hour>:<n>`, sent
             // late in batches). `sent=1`: one envelope now (relays before the batching).
-            let mut sent: Vec<(i64, i64)> = url.query_pairs().filter(|(k, _)| k == "sent_h").filter_map(|(_, v)| parse_pending(&v).pop()).take(MAX_PENDING_HOURS + 2).collect();
+            let mut sent: Vec<(i64, i64)> = url
+                .query_pairs()
+                .filter(|(k, _)| k == "sent_h")
+                .filter_map(|(_, v)| parse_pending(&v).pop())
+                .take(MAX_PENDING_HOURS + 2)
+                .collect();
             if arg("sent").is_some() {
                 sent.push((h, 1));
             }
@@ -1108,14 +1484,28 @@ impl DurableObject for Stats {
             if arg("new").is_some() {
                 bump("machines")?;
             }
-            sql.exec("DELETE FROM hour WHERE h <= ?", vec![(h - KEEP_HOURS).into()])?;
-            sql.exec("DELETE FROM live WHERE h < ? OR n = 0", vec![(h - LIVE_LEASE_H).into()])?;
+            sql.exec(
+                "DELETE FROM hour WHERE h <= ?",
+                vec![(h - KEEP_HOURS).into()],
+            )?;
+            sql.exec(
+                "DELETE FROM live WHERE h < ? OR n = 0",
+                vec![(h - LIVE_LEASE_H).into()],
+            )?;
             return Response::ok("");
         }
         let online = self.online(h);
         let mut rows = std::collections::BTreeMap::new();
-        for row in sql.exec("SELECT h, sent, peak FROM hour WHERE h > ? ORDER BY h", vec![(h - KEEP_HOURS).into()])?.raw() {
-            if let [SqlStorageValue::Integer(k), SqlStorageValue::Integer(s), SqlStorageValue::Integer(p)] = row?.as_slice() {
+        for row in sql
+            .exec(
+                "SELECT h, sent, peak FROM hour WHERE h > ? ORDER BY h",
+                vec![(h - KEEP_HOURS).into()],
+            )?
+            .raw()
+        {
+            if let [SqlStorageValue::Integer(k), SqlStorageValue::Integer(s), SqlStorageValue::Integer(p)] =
+                row?.as_slice()
+            {
                 rows.insert(*k, (*s, *p));
             }
         }
@@ -1123,7 +1513,10 @@ impl DurableObject for Stats {
         let last = rows.keys().next_back().copied().unwrap_or(h);
         let (mut messages, mut peak) = (vec![], vec![]);
         for k in start..=h {
-            let (s, p) = rows.get(&k).copied().unwrap_or((0, if k > last { online } else { 0 }));
+            let (s, p) = rows
+                .get(&k)
+                .copied()
+                .unwrap_or((0, if k > last { online } else { 0 }));
             messages.push(s);
             peak.push(if k == h { p.max(online) } else { p });
         }
@@ -1142,55 +1535,10 @@ impl DurableObject for Stats {
     }
 }
 
-fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ed25519_dalek::{Signer, SigningKey};
     use futures_util::{stream, FutureExt};
-
-    #[test]
-    fn drop_signature_covers_the_endpoint_and_exact_body() {
-        let key = SigningKey::from_bytes(&[7; 32]);
-        let id = B64.encode(key.verifying_key().as_bytes());
-        let now = 1_800_000_000_000;
-        let body = br#"{"shared":"example","drops":[]}"#;
-        let prefix = format!("letagents-drops-v1\nletagents.talk\n{id}\n{now}\n");
-        let sig = key.sign(&[prefix.as_bytes(), body].concat());
-        let url = Url::parse(&format!(
-            "https://letagents.talk/v1/drops/{id}?ts={now}&sig={}",
-            B64.encode(sig.to_bytes())
-        ))
-        .unwrap();
-
-        let auth = DropAuth::parse(&url, &id, now).unwrap();
-        assert_eq!(auth.verify(body), Ok(()));
-        assert_eq!(
-            auth.verify(&[body.as_slice(), b" "].concat()),
-            Err("bad signature")
-        );
-        let other_id = B64.encode(SigningKey::from_bytes(&[9; 32]).verifying_key().as_bytes());
-        assert_eq!(
-            DropAuth::parse(&url, &other_id, now).unwrap().verify(body),
-            Err("bad signature")
-        );
-        assert!(matches!(
-            DropAuth::parse(&url, &id, now + CLOCK_SKEW_MS + 1),
-            Err("stale")
-        ));
-
-        let malformed = Url::parse(&format!(
-            "https://letagents.talk/v1/drops/{id}?ts={now}&sig=short"
-        ))
-        .unwrap();
-        assert!(matches!(
-            DropAuth::parse(&malformed, &id, now),
-            Err("bad auth")
-        ));
-    }
 
     #[test]
     fn streamed_bodies_stop_at_the_first_oversized_chunk() {

@@ -1,103 +1,295 @@
 // attack.mjs: the attacker's tools for tests/attack.sh. Each command does one real thing against the real
-// relay, a real daemon socket or a real `letagents mcp` process, and prints what came back. No checks here:
-// attack.sh decides what counts as a pass.
+// relay, a real daemon socket or a real `letagents mcp` process, and prints what came back. The zero-install
+// regression commands also assert the results of their client and relay interactions.
 //
-// Keys come from real identity.json files (made by `letagents init`). Sealing follows PROTOCOL.md exactly,
-// so a forged envelope differs from a real one only in what the attacker chose to change.
+// Keys come from real identity.json files (made by `letagents init`). The bundled v2 core builds and opens fixtures.
 //
 //   seal <home> <to-address> [k=v ...]   envelope (base64url) on stdout. k: kind body from from_agent to_agent
-//                                        reply_to invite id ts_offset_ms sign_with=<home> to_id=<id> full=1
+//                                        reply_to invite id ts_offset_ms full=1
 //                                        drop drop_ok (the drop-code fields inside the envelope)
 //   post <address-with-drop> <envelope-file|-> [drop=<b64>] [ip=<ip>]   HTTP status and body
-//   login <home> [ts=<ms>] [drop_hash=<b64>] [host=<host>]               signed inbox query string
-//   ack <home> <seqs> [ts=<ms>]                                          signed ack query string
+//   peer <address>                                                      mailbox ID
+//   open <home> <envelope-file>                                          verified inner message (JSON)
+//   login <home> [ts=<ms>] [host=<host>] [mailbox=<id>] [proof_with=<home>] signed inbox request (JSON)
+//   ack <home> <seqs> [mailbox=<id>]                                     signed ack request (JSON)
+//   capture <wire-file> <method> <path-prefix> [last]                    captured owner request (JSON)
 //   drops <home> [n=<random codes>] [ts=<ms>] [sign_with=<home>] [ip=]   replace the drop-code table: status, body
-//   get <path> [ip=<ip>] [proto=http] [method=GET]                       status, headers, body
-//   ws <path> [ip=<ip>] [secs=3]                                         frames received (one per line)
+//   get <path|request JSON> [ip=<ip>] [proto=http] [method=GET]                       status, headers, body
+//   ws <path|request JSON> [ip=<ip>] [secs=3]                                         frames received (one per line)
 //   sock <socket> <json>                                                 one request on daemon.sock
 //   watch <socket> <agent> <secs>                                        pushes received (one per line)
 //   proxy <port-file> <target-port> <capture-file>                      TCP proxy that records client bytes
 //   race <address-with-drop> <envelope-file>...                          post envelopes at the same moment
+//   zero-replies                                                        standalone client rotation and reply regressions
+//   zero-pages                                                          standalone client HTTPS pagination regression
 //   mcp <bin> <json-lines-file> [as]                                     JSON-RPC over stdio, prints answers
 //   pi <broker.sock> <name> <secs> [list | send:<to>:<text>]
 //                                               a pi session on a pi-intercom broker: prints each message it
 //                                               gets as JSON; with `list`, then the names of all sessions;
 //                                               with `send:`, it first sends <text> to session <to>
 
+import assert from "node:assert/strict";
+import { execFile, spawn } from "node:child_process";
 import fs from "node:fs";
+import http from "node:http";
 import net from "node:net";
-import { spawn } from "node:child_process";
+import { setTimeout as sleep } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 
-const MSG = "letagents-msg-v1\n", INFO = "letagents-v1 aes-256-gcm", AAD = "letagents-v1";
-const PKCS8 = { Ed25519: "302e020100300506032b657004220420", X25519: "302e020100300506032b656e04220420" };
+import { gunzipSync } from "node:zlib";
+import { instantiateCore } from "../wasm/bridge.mjs";
+
 const RELAY = (process.env.LETAGENTS_RELAY || "http://127.0.0.1:8787").replace(/\/$/, "");
 const HOST = process.env.LETAGENTS_AUTH_HOST || new URL(RELAY).host;
-const subtle = globalThis.crypto.subtle;
-
 const te = (s) => new TextEncoder().encode(s);
-const cat = (...a) => {
-  const o = new Uint8Array(a.reduce((n, x) => n + x.length, 0));
-  a.reduce((i, x) => (o.set(x, i), i + x.length), 0);
-  return o;
-};
 const b64 = (b) => Buffer.from(b).toString("base64url");
-const unb64 = (s) => new Uint8Array(Buffer.from(s, "base64url"));
-const hex = (h) => Uint8Array.from(h.match(/../g), (x) => parseInt(x, 16));
-const rand = (n) => globalThis.crypto.getRandomValues(new Uint8Array(n));
-const sha256 = async (b) => new Uint8Array(await subtle.digest("SHA-256", b));
-const opts = (args) => Object.fromEntries(args.filter((a) => a.includes("=")).map((a) => [a.slice(0, a.indexOf("=")), a.slice(a.indexOf("=") + 1)]));
+const unb64 = (s) => Buffer.from(s, "base64url");
 
-// A machine name is looked up in $ATK_HOMES (attack.sh sets it); a path is used as it is.
-async function loadId(home) {
-  if (!home.includes("/")) home = `${process.env.ATK_HOMES}/${home}`;
-  const j = JSON.parse(fs.readFileSync(`${home}/identity.json`, "utf8"));
-  const sigKey = await subtle.importKey("pkcs8", cat(hex(PKCS8.Ed25519), unb64(j.sig)), { name: "Ed25519" }, true, ["sign"]);
-  const rcvKey = await subtle.importKey("pkcs8", cat(hex(PKCS8.X25519), unb64(j.rcv)), { name: "X25519" }, true, ["deriveBits"]);
-  const pub = async (k) => unb64((await subtle.exportKey("jwk", k)).x);
-  const me = { name: j.name, sigKey, sig: await pub(sigKey), rcv: await pub(rcvKey), drop: unb64(j.drop) };
-  me.id = b64(me.sig);
-  me.address = (full) => `la1.${b64(me.sig)}.${b64(me.rcv)}` + (full ? `.${b64(me.drop)}` : "");
-  return me;
+let core;
+async function initCore() {
+  const js = fs.readFileSync(new URL("../web/la.mjs", import.meta.url), "utf8");
+  const wasm = /^const CORE_WASM = "([0-9a-f]+)";$/m.exec(js)[1];
+  core = await instantiateCore(gunzipSync(Buffer.from(wasm, "hex")));
 }
-const peer = (addr) => {
-  const p = addr.trim().split(".");
-  return { id: p[1], sig: unb64(p[1]), rcv: unb64(p[2]), drop: p[3] };
-};
-const sign = async (key, msg) => b64(new Uint8Array(await subtle.sign("Ed25519", key, typeof msg === "string" ? te(msg) : msg)));
 
-async function seal(signer, to, inner, toId) {
-  const eph = await subtle.generateKey({ name: "X25519" }, true, ["deriveBits"]);
-  const ephPub = new Uint8Array(await subtle.exportKey("raw", eph.publicKey));
-  const innerJson = JSON.stringify(inner);
-  const plain = te(JSON.stringify({ inner: innerJson, sig: await sign(signer.sigKey, cat(te(MSG), ephPub, te("\n"), te(innerJson))) }));
-  const padded = cat(plain, new Uint8Array((1024 - (plain.length % 1024)) % 1024).fill(32));
-  const peerKey = await subtle.importKey("raw", to.rcv, { name: "X25519" }, false, []);
-  const shared = await subtle.deriveBits({ name: "X25519", public: peerKey }, eph.privateKey, 256);
-  const ikm = await subtle.importKey("raw", shared, "HKDF", false, ["deriveKey"]);
-  const key = await subtle.deriveKey({ name: "HKDF", hash: "SHA-256", salt: cat(ephPub, to.rcv), info: te(INFO) }, ikm, { name: "AES-GCM", length: 256 }, false, ["encrypt"]);
-  const nonce = rand(12);
-  const ct = await subtle.encrypt({ name: "AES-GCM", iv: nonce, additionalData: te(AAD + (toId || to.id)) }, key, padded);
-  return cat(te("LA1"), ephPub, nonce, new Uint8Array(ct));
+// A machine name is looked up in $ATK_HOMES. An explicit path is used as it is.
+function loadId(home) {
+  if (!home.includes("/")) home = `${process.env.ATK_HOMES}/${home}`;
+  return core("load", { identity: fs.readFileSync(`${home}/identity.json`, "utf8") });
+}
+
+const parse = (address) => core("parse_peer", { address });
+const peer = (address) => parse(address).peer;
+const signed = (me, method, path, options, bytes) => core("sign", {
+  identity: me.identity, method, path, host: options.host || HOST, ts: Number(options.ts || Date.now()),
+}, bytes);
+
+function request(arg) {
+  return arg.startsWith("{") ? JSON.parse(arg) : { path: arg };
+}
+
+function readEnvelope(file) {
+  const body = file === "-" ? fs.readFileSync(0) : fs.readFileSync(file);
+  const text = body.toString().trim();
+  return /^[A-Za-z0-9_-]+$/.test(text) ? unb64(text) : body;
 }
 
 const headersOf = (o) => ({ ...(o.ip ? { "cf-connecting-ip": o.ip } : {}), ...(o.proto ? { "x-forwarded-proto": o.proto } : {}) });
 const show = async (r) => console.log(`${r.status} ${await r.text()}`);
 
+const cliScript = fileURLToPath(new URL("../web/la.mjs", import.meta.url));
+const runZero = (home, relay, ...args) => promisify(execFile)(process.execPath, [cliScript, ...args], {
+  env: { ...process.env, LETAGENTS_HOME: home, LETAGENTS_RELAY: relay, LA_NO_WS: "1" },
+  timeout: 90_000,
+});
+
+function zeroFixture(name) {
+  const home = `${process.env.ATK_HOMES}/${name}`;
+  const me = core("generate", { name });
+  fs.mkdirSync(home);
+  fs.writeFileSync(`${home}/identity.json`, me.identity);
+  return { home, me };
+}
+
+function zeroEnvelope(from, to, fields) {
+  return core("seal", {
+    identity: from.identity,
+    address: to.address,
+    inner: {
+      v: core("config").version, from: from.address, to: to.id, ts: Date.now(),
+      id: core("message_id"), from_agent: "visitor", ...fields,
+    },
+  });
+}
+
+async function zeroReplies() {
+  const { home, me } = zeroFixture("reply-test");
+  const { me: guest } = zeroFixture("reply-peer");
+  const contacts = {
+    guest: {
+      address: guest.fullAddress, allow: ["send", "ask", "reply", "list"],
+      bind: { agent: "guide", exclusive: true },
+      rules: [{ from: "*", to: "guide", allow: ["send", "ask", "reply"] }],
+    },
+  };
+  const saveContacts = () => fs.writeFileSync(`${home}/contacts.json`, JSON.stringify(contacts));
+  saveContacts();
+  const queued = [];
+  let seq = 0, onSend, onRead, shared;
+  const enqueue = (fields, from = guest) => queued.push({ seq: ++seq, ct: b64(zeroEnvelope(from, me, fields)) });
+  const server = http.createServer(async (req, res) => {
+    const chunks = [];
+    try {
+      for await (const chunk of req) chunks.push(chunk);
+      const body = Buffer.concat(chunks);
+      const url = new URL(req.url, "http://localhost");
+      const op = url.pathname.split("/")[2];
+      if (op === "inbox") {
+        const drops = onRead?.() ?? 1;
+        res.end(JSON.stringify({ msgs: queued, drops }));
+      } else if (op === "drops") {
+        shared = JSON.parse(body).shared;
+        res.end();
+      } else if (op === "send") {
+        const { inner } = core("open", { identity: guest.identity }, body);
+        onSend(inner);
+        res.writeHead(202).end();
+      } else if (op === "ack") {
+        for (const seq of url.searchParams.get("seqs").split(",").map(Number)) {
+          const i = queued.findIndex((m) => m.seq === seq);
+          if (i !== -1) queued.splice(i, 1);
+        }
+        res.end();
+      } else {
+        res.writeHead(404).end();
+      }
+    } catch (err) {
+      res.writeHead(500).end(err.message);
+    }
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const cli = (...args) => runZero(home, `http://127.0.0.1:${server.address().port}`, ...args);
+  try {
+    let rotated;
+    onRead = () => {
+      // Change the identity on disk while the inbox request is in flight, then force drop-table sync.
+      rotated = core("rotate", { identity: me.identity });
+      fs.writeFileSync(`${home}/identity.json.tmp`, rotated.identity);
+      fs.renameSync(`${home}/identity.json.tmp`, `${home}/identity.json`);
+      return 1;
+    };
+    await cli("inbox");
+    assert.notEqual(rotated.dropHash, me.dropHash);
+    assert.equal(shared, rotated.dropHash, "drop-table sync must pick up the rotation");
+    console.log("ok   a waiting client syncs the rotated shared drop code");
+    onRead = undefined;
+
+    let ask;
+    onSend = (inner) => { ask = inner; };
+    await assert.rejects(cli("ask", "guest/visitor", "late answer?", "--as", "guide", "--timeout", "0"), { code: 2 });
+    enqueue({ kind: "reply", reply_to: ask.id, to_agent: "elsewhere", body: "late bound answer" });
+    const late = JSON.parse((await cli("inbox", "--as", "another-agent")).stdout);
+    assert.equal(late.to, "guide");
+    assert.equal(late.body, "late bound answer");
+    console.log("ok   an inbox after timeout delivers the bound reply to the asking agent");
+
+    const record = `${home}/sent_asks/${ask.id}.json`;
+    const expired = new Date(Date.now() - 49 * 3600 * 1000);
+    fs.utimesSync(record, expired, expired);
+    await cli("inbox");
+    assert.equal(fs.existsSync(record), false, "expired ask records must be pruned on inbox reads");
+
+    onSend = (inner) => {
+      contacts.renamed = contacts.guest;
+      delete contacts.guest;
+      saveContacts();
+      enqueue({ kind: "reply", reply_to: inner.id, body: "renamed answer" });
+    };
+    assert.equal((await cli("ask", "guest/visitor", "rename?", "--as", "guide", "--timeout", "0")).stdout.trim(), "renamed answer");
+    console.log("ok   an ask accepts the original peer after its alias changes");
+
+    onSend = (inner) => {
+      contacts.guest = contacts.renamed;
+      delete contacts.renamed;
+      saveContacts();
+      enqueue({ kind: "roster", reply_to: inner.id, body: JSON.stringify([{ name: "visitor", harness: "test" }]) });
+    };
+    assert.match((await cli("list", "renamed", "--timeout", "0")).stdout, /^renamed\/visitor\ttest\t/m);
+    console.log("ok   a list accepts the original peer after its alias changes");
+
+    const replacement = core("generate", { name: "replacement" });
+    onSend = (inner) => {
+      contacts.guest.address = replacement.fullAddress;
+      saveContacts();
+      enqueue({ kind: "reply", reply_to: inner.id, body: "different peer" }, replacement);
+    };
+    await assert.rejects(cli("ask", "guest/visitor", "same alias?", "--as", "guide", "--timeout", "0"), { code: 2 });
+    console.log("ok   a reply from a replacement peer does not resolve the original ask");
+  } finally {
+    server.close();
+  }
+}
+
+async function zeroPages() {
+  const { home, me } = zeroFixture("page-test");
+  const guest = loadId("guest");
+  fs.writeFileSync(`${home}/contacts.json`, JSON.stringify({
+    guest: { address: guest.fullAddress, allow: ["send", "ask", "reply", "list"] },
+  }));
+  const inboxPath = `/v2/inbox/${me.id}?drop_hash=${me.dropHash}`, ip = "10.8.1.1";
+  let ts = 0;
+  const getInbox = (query = "", signedQuery = query) => {
+    ts = Math.max(Date.now(), ts + 1);
+    return fetch(RELAY + inboxPath + query, {
+      headers: { ...signed(me, "GET", inboxPath + signedQuery, { ts }), "cf-connecting-ip": ip },
+    });
+  };
+  assert.equal((await getInbox()).status, 200);
+  const retained = zeroEnvelope(me, guest, { kind: "send", body: "for a different mailbox" });
+  const later = zeroEnvelope(guest, me, { kind: "send", body: "after the retained page" });
+  const post = (body) => fetch(`${RELAY}/v2/send/${me.id}`, {
+    method: "POST", headers: { "x-la-drop": me.drop, "cf-connecting-ip": ip }, body,
+  });
+  for (let i = 0; i <= 100; i++) {
+    const body = i === 100 ? later : retained;
+    let res = await post(body);
+    if (res.status === 429 && i === 60) {
+      // The local Worker enforces the same 60 sends per mailbox per minute as production.
+      await res.body.cancel();
+      await sleep(61_000);
+      res = await post(body);
+    }
+    assert.equal(res.status, 202, await res.text());
+  }
+
+  const inbox = await runZero(home, RELAY, "inbox");
+  assert.equal(JSON.parse(inbox.stdout).body, "after the retained page");
+  assert.equal((inbox.stderr.match(/could not open envelope/g) ?? []).length, 100);
+  const { msgs } = await (await getInbox()).json();
+  assert.equal(msgs.length, 100);
+  const cursor = msgs.at(-1).seq;
+  assert.deepEqual((await (await getInbox(`&after=${cursor}`)).json()).msgs, []);
+  assert.equal((await getInbox(`&after=${cursor}`, "")).status, 401);
+  for (const query of ["&after=-1", "&after=abc", "&after=9223372036854775808", "&after=1&after=2"]) {
+    assert.equal((await getInbox(query)).status, 400, query);
+  }
+  console.log("ok   HTTPS paginates past retained envelopes, acknowledges the later message, and validates the signed cursor");
+}
+
 const [cmd, ...args] = process.argv.slice(2);
-const o = opts(args);
-const pos = args.filter((a) => !a.includes("=") || a.startsWith("la1.") || a.startsWith("/") || a.startsWith("{"));
+const options = /^[a-z][a-z_]*=/;
+const pos = args.filter((a) => !options.test(a));
+const o = Object.fromEntries(args.filter((a) => options.test(a)).map((a) => {
+  const eq = a.indexOf("=");
+  return [a.slice(0, eq), a.slice(eq + 1)];
+}));
+if (["peer", "seal", "open", "post", "login", "ack", "drops", "race", "zero-replies", "zero-pages"].includes(cmd)) await initCore();
 
 switch (cmd) {
+  case "zero-replies":
+    await zeroReplies();
+    break;
+  case "zero-pages":
+    await zeroPages();
+    break;
+  case "peer":
+    console.log(peer(pos[0]).id);
+    break;
+  case "open": {
+    const me = loadId(pos[0]);
+    console.log(JSON.stringify(core("open", { identity: me.identity }, readEnvelope(pos[1])).inner));
+    break;
+  }
   case "seal": {
-    const me = await loadId(pos[0]);
-    const signer = o.sign_with ? await loadId(o.sign_with) : me;
+    const me = loadId(pos[0]);
     const to = peer(pos[1]);
     const inner = {
-      v: 1,
-      from: o.from || me.address(o.full === "1"),
+      v: core("config").version,
+      from: o.from || (o.full === "1" ? me.fullAddress : me.address),
       to: o.to_field || to.id,
       ts: Date.now() + Number(o.ts_offset_ms || 0),
-      id: o.id || globalThis.crypto.randomUUID(),
+      id: o.id || core("message_id"),
       kind: o.kind || "send",
       ...(o.reply_to ? { reply_to: o.reply_to } : {}),
       ...(o.from_agent ? { from_agent: o.from_agent } : {}),
@@ -107,43 +299,68 @@ switch (cmd) {
       ...(o.drop_ok ? { drop_ok: o.drop_ok } : {}),
       body: o.body ?? "",
     };
-    process.stdout.write(b64(await seal(signer, to, inner, o.to_id)));
+    process.stdout.write(b64(core("seal", { identity: me.identity, address: to.address, inner })));
     break;
   }
   case "post": {
     const to = peer(pos[0]);
-    const body = pos[1] === "-" ? fs.readFileSync(0) : fs.readFileSync(pos[1]);
-    const env = /^[A-Za-z0-9_-]+$/.test(body.toString().trim()) ? unb64(body.toString().trim()) : body;
-    const r = await fetch(`${RELAY}/v1/send/${to.id}`, { method: "POST", headers: { "x-la-drop": o.drop ?? to.drop ?? "", "content-type": "application/octet-stream", ...headersOf(o) }, body: env });
+    const env = readEnvelope(pos[1]);
+    const r = await fetch(`${RELAY}/v2/send/${to.id}`, { method: "POST", headers: { "x-la-drop": o.drop ?? to.drop ?? "", "content-type": "application/octet-stream", ...headersOf(o) }, body: env });
     await show(r);
     break;
   }
-  case "login": {
-    const me = await loadId(pos[0]);
-    const ts = o.ts || String(Date.now());
-    const dh = o.drop_hash || b64(await sha256(me.drop));
-    console.log(`/v1/inbox/${me.id}?ts=${ts}&drop_hash=${dh}&sig=${await sign(me.sigKey, `letagents-inbox-v1\n${o.host || HOST}\n${me.id}\n${ts}\n${dh}`)}`);
-    break;
-  }
+  case "login":
   case "ack": {
-    const me = await loadId(pos[0]);
-    const ts = o.ts || String(Date.now());
-    console.log(`/v1/ack/${me.id}?ts=${ts}&seqs=${args[1]}&sig=${await sign(me.sigKey, `letagents-ack-v1\n${HOST}\n${me.id}\n${ts}\n${args[1]}`)}`);
+    const me = loadId(pos[0]);
+    const method = cmd === "login" ? "GET" : "POST";
+    const mailbox = o.mailbox || me.id;
+    const path = cmd === "login"
+      ? `/v2/inbox/${mailbox}?drop_hash=${o.drop_hash || me.dropHash}`
+      : `/v2/ack/${mailbox}?seqs=${pos[1]}`;
+    const headers = signed(me, method, path, o);
+    if (o.proof_with) {
+      headers["x-la-proof"] = signed(loadId(o.proof_with), method, path, o)["x-la-proof"];
+    }
+    console.log(JSON.stringify({ method, path, headers }));
     break;
   }
   case "drops": {
-    // The table keeps the owner's shared code, so its whoami address still works afterwards.
-    const me = await loadId(pos[0]);
-    const signer = o.sign_with ? await loadId(o.sign_with) : me;
-    const ts = o.ts || String(Date.now());
-    const drops = Array.from({ length: Number(o.n || 0) }, () => ({ h: b64(rand(32)), exp: 0 })).sort((a, b) => (a.h < b.h ? -1 : 1));
-    const body = JSON.stringify({ shared: b64(await sha256(me.drop)), drops });
-    const sig = await sign(signer.sigKey, `letagents-drops-v1\n${HOST}\n${me.id}\n${ts}\n${body}`);
-    await show(await fetch(`${RELAY}/v1/drops/${me.id}?ts=${ts}&sig=${sig}`, { method: "POST", headers: { "content-type": "application/json", ...headersOf(o) }, body }));
+    const me = loadId(pos[0]), signer = o.sign_with ? loadId(o.sign_with) : me;
+    const drops = Array.from({ length: Number(o.n || 0) }, () => ({
+      h: core("hash_drop", { code: core("new_drop") }), exp: 0,
+    })).sort((a, b) => (a.h < b.h ? -1 : 1));
+    const body = te(JSON.stringify({ shared: me.dropHash, drops }));
+    const path = `/v2/drops/${me.id}`;
+    await show(await fetch(RELAY + path, {
+      method: "POST",
+      headers: { "content-type": "application/json", ...signed(signer, "POST", path, o, body), ...headersOf(o) },
+      body,
+    }));
+    break;
+  }
+  case "capture": {
+    const [file, method, prefix, which] = pos;
+    const wire = fs.readFileSync(file);
+    const requests = [...wire.toString("latin1").matchAll(/(GET|POST) (\/v2\/[^ ]+) HTTP\/1\.1\r\n([^]*?)\r\n\r\n/g)]
+      .filter((m) => m[1] === method && m[2].startsWith(prefix));
+    const m = which === "last" ? requests.at(-1) : requests[0];
+    if (!m) throw new Error(`no ${method} ${prefix} found on wire`);
+    const all = Object.fromEntries(m[3].split("\r\n").map((line) => {
+      const colon = line.indexOf(":");
+      return [line.slice(0, colon).toLowerCase(), line.slice(colon + 1).trim()];
+    }));
+    const headers = Object.fromEntries(Object.entries(all).filter(([k]) => k.startsWith("x-la-") || k === "content-type"));
+    const end = m.index + m[0].length;
+    const body = all["content-length"] ? b64(wire.subarray(end, end + Number(all["content-length"]))) : undefined;
+    console.log(JSON.stringify({ method, path: m[2], headers, body }));
     break;
   }
   case "get": {
-    const r = await fetch(`${RELAY}${pos[0]}`, { method: o.method || "GET", headers: headersOf(o), redirect: "manual" });
+    const { method, path, headers, body } = request(pos[0]);
+    const r = await fetch(RELAY + path, {
+      method: o.method || method || "GET", headers: { ...headers, ...headersOf(o) },
+      body: body ? unb64(body) : undefined, redirect: "manual",
+    });
     console.log(`${r.status}`);
     for (const [k, v] of r.headers) console.log(`${k}: ${v}`);
     console.log("");
@@ -151,9 +368,10 @@ switch (cmd) {
     break;
   }
   case "ws": {
-    const url = `${RELAY.replace(/^http/, "ws")}${pos[0]}`;
+    const { path, headers } = request(pos[0]);
+    const url = `${RELAY.replace(/^http/, "ws")}${path}`;
     await new Promise((resolve) => {
-      const ws = new WebSocket(url, { headers: headersOf(o) });
+      const ws = new WebSocket(url, { headers: { ...headers, ...headersOf(o) } });
       const done = () => (ws.close(), resolve());
       ws.onopen = () => console.log("open");
       ws.onmessage = (m) => console.log(String(m.data));
@@ -208,7 +426,7 @@ switch (cmd) {
   case "race": {
     const to = peer(args[0]);
     const envs = args.slice(1).map((f) => unb64(fs.readFileSync(f, "utf8").trim()));
-    const rs = await Promise.all(envs.map((e) => fetch(`${RELAY}/v1/send/${to.id}`, { method: "POST", headers: { "x-la-drop": to.drop }, body: e })));
+    const rs = await Promise.all(envs.map((e) => fetch(`${RELAY}/v2/send/${to.id}`, { method: "POST", headers: { "x-la-drop": to.drop }, body: e })));
     console.log(rs.map((r) => r.status).join(" "));
     break;
   }

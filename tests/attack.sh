@@ -41,9 +41,9 @@ if [ "${1:-}" = --prod ]; then
     sleep 10
   done
   check "prod http://install.sh redirects to https ($code)" test "$code" = "301 https://letagents.talk/install.sh"
-  code=$(curl -sS -o /dev/null -w '%{http_code}' -X POST http://letagents.talk/v1/send/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA)
+  code=$(curl -sS -o /dev/null -w '%{http_code}' -X POST http://letagents.talk/v2/send/v2_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA)
   check "prod http API refused ($code)" test "$code" = 403
-  out=$(curl -sS -w ' %{http_code}' "$P/v1/inbox/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA?ts=$(($(date +%s) * 1000))&drop_hash=x&sig=y")
+  out=$(curl -sS -w ' %{http_code}' "$P/v2/inbox/v2_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA?drop_hash=x")
   check "prod unsigned inbox: 401 with a short error ($out)" grep -qx '{"error":"bad auth"} 401' <<<"$out"
   out=$(curl -sS -w ' %{http_code}' "$P/nope/../../etc/passwd")
   check "prod unknown path: JSON 404, nothing else ($out)" grep -qx '{"error":"not found"} 404' <<<"$out"
@@ -127,7 +127,9 @@ la() {
 addr() { la "$1" whoami | sed -n 's/^address: *//p'; }
 for m in alice bob carol dana ivy mallory; do la $m init $m >/dev/null || die "init $m"; done
 A=$(addr alice); B=$(addr bob); C=$(addr carol); D=$(addr dana); M=$(addr mallory)
-A_ID=$(cut -d. -f2 <<<"$A"); B_ID=$(cut -d. -f2 <<<"$B"); D_ID=$(cut -d. -f2 <<<"$D")
+mailbox() { node "$AT" peer "$1"; }
+A_ID=$(mailbox "$A"); B_ID=$(mailbox "$B"); C_ID=$(mailbox "$C"); D_ID=$(mailbox "$D")
+[[ $A_ID = v2_* && $A = la2.* ]] || die "expected a v2 identity"
 la alice contact add bobmach "$B" >/dev/null && la bob contact add alicemach "$A" >/dev/null || die "contacts"
 la alice contact add carolmach "$C" >/dev/null && la carol contact add alicemach "$A" >/dev/null || die "contacts"
 la dana check >/dev/null 2>&1 # opens dana's mailbox
@@ -154,7 +156,7 @@ check "control: bob -> alice/planner pushed ($out)" grep -q "pushed" <<<"$out"
 check "control: the planner session got it" wait_for 10 grep -q "$SECRET" "$T/pi-planner.out"
 
 # ---------- A. outsider with the relay URL (mallory also knows alice's full address) ----------
-q=$(node "$AT" login mallory | sed "s#/v1/inbox/[^?]*#/v1/inbox/$A_ID#")
+q=$(node "$AT" login mallory mailbox="$A_ID")
 out=$(node "$AT" get "$q" ip=10.1.0.1)
 check "A1 HTTPS poll of alice's mailbox with mallory's key: 401, no mail" bash -c 'head -1 <<<"$0" | grep -qx 401 && ! grep -q msgs <<<"$0"' "$out"
 out=$(node "$AT" ws "$q" ip=10.1.0.2 secs=2)
@@ -163,40 +165,57 @@ check "A2 WSS login to alice's mailbox with mallory's key: refused, no frames" b
 # A captured login (from the wire, as the relay or a TLS-breaking proxy would see it) cannot be used again.
 # dana logs in once through the capture proxy:
 LETAGENTS_HOME="$T/dana" LETAGENTS_RELAY=$WIRE "$BIN" check >/dev/null 2>&1
-cap=$(grep -ao "/v1/inbox/$D_ID?[^ ]*" "$T/wire.bin" | tail -1)
-out=$(node "$AT" get "$cap" ip=10.1.0.3 | head -1)$(node "$AT" get "$cap" ip=10.1.0.3 | tail -1)
+cap=$(node "$AT" capture "$T/wire.bin" GET "/v2/inbox/$D_ID?" last)
+out=$(node "$AT" get "$cap" ip=10.1.0.3 | sed -n '1p;$p' | tr -d '\n')
 check "A3 replayed HTTPS login (captured on the wire): 401 replayed ($out)" grep -q '^401{"error":"replayed"}' <<<"$out"
-capw=$(grep -ao "/v1/inbox/$A_ID?[^ ]*" "$T/wire.bin" | head -1)
+capw=$(node "$AT" capture "$T/wire.bin" GET "/v2/inbox/$A_ID?")
+out=$(node "$AT" ws "$(node "$AT" login dana)" ip=10.1.0.9 secs=1)
+check "A3 control: a fresh signed WebSocket request receives ready" grep -q '"t":"ready"' <<<"$out"
 out=$(node "$AT" ws "$capw" ip=10.1.0.4 secs=2)
 check "A3 replayed WSS login of alice's daemon: refused, no frames" bash -c '! grep -q "^open\|\"t\"" <<<"$0"' "$out"
 now=$(($(date +%s) * 1000))
 for skew in -180000 180000; do
   out=$(node "$AT" get "$(node "$AT" login dana ts=$((now + skew)))" ip=10.1.0.5 | tail -1)
-  check "A4 login signed with ts ${skew} ms: stale ($out)" grep -q stale <<<"$out"
+  check "A4 login signed with ts ${skew} ms: stale ($out)" grep -qx '{"error":"bad auth"}' <<<"$out"
 done
 out=$(node "$AT" get "$(node "$AT" login dana host=evil.example)" ip=10.1.0.6 | tail -1)
-check "A4 login signed for another host: bad signature ($out)" grep -q "bad signature" <<<"$out"
+check "A4 login signed for another host: refused ($out)" grep -qx '{"error":"bad auth"}' <<<"$out"
 
 # A forged ack cannot delete mail; junk logins cannot lock the owner out.
 node "$AT" seal mallory "$D" kind=send body=still-here >"$T/d.env"
 node "$AT" post "$D" "$T/d.env" ip=10.1.0.7 >/dev/null
-out=$(node "$AT" get "$(node "$AT" ack mallory 1,2,3,4,5 | sed "s#/v1/ack/[^?]*#/v1/ack/$D_ID#")" method=POST ip=10.1.0.8 | head -1)
+out=$(node "$AT" get "$(node "$AT" ack mallory 1,2,3,4,5 mailbox="$D_ID")" method=POST ip=10.1.0.8 | sed -n '1p')
 check "A5 ack forged by mallory: 401 ($out)" test "$out" = 401
+ack_with_body=$(node -e 'const req = JSON.parse(process.argv[1]); req.body = Buffer.from("extra").toString("base64url"); console.log(JSON.stringify(req));' "$(node "$AT" ack dana 1,2,3,4,5)")
+out=$(node "$AT" get "$ack_with_body" ip=10.1.0.10 | sed -n '1p')
+check "A5 a properly signed ack carrying a nonempty body: 401 ($out)" test "$out" = 401
 # (The owner's login comes from its own IP, as on the internet: in wrangler dev all local binaries share one.)
-for i in $(seq 1 12); do curl -s -o /dev/null -H "cf-connecting-ip: 10.2.0.$i" "$RELAY/v1/inbox/$D_ID?ts=$now&drop_hash=x&sig=y"; done
+for i in $(seq 1 12); do curl -s -o /dev/null -H "cf-connecting-ip: 10.2.0.$i" "$RELAY/v2/inbox/$D_ID?ts=$now&drop_hash=x&sig=y"; done
 out=$(node "$AT" get "$(node "$AT" login dana)" ip=10.2.1.1 | sed -n '1p;$p' | tr '\n' ' ')
 check "A6 12 junk logins from 12 IPs do not lock dana out; the mail is still there (${out:0:40})" grep -q '^200 {.*"msgs":\[{' <<<"$out"
 
+out=$(node "$AT" get "$(node "$AT" login dana proof_with=mallory)" ip=10.2.1.2 | sed -n '1p;$p' | tr -d '\n')
+check "A6 the correct signer with a different key proof: 401 ($out)" grep -qx '401{"error":"bad auth"}' <<<"$out"
 # Sender authenticity inside the envelope.
-before=$(count "$T/alice.log" "bad signature")
 X=$(mark forged)
-node "$AT" seal mallory "$A" from="$(cut -d. -f1-3 <<<"$B")" kind=send to_agent=planner body="$X" >"$T/f.env"
-node "$AT" post "$A" "$T/f.env" ip=10.1.1.1 >/dev/null
-check "A7 mallory signs as bob: dropped (bad signature)" wait_for 10 logged "$T/alice.log" "bad signature" -gt "$before"
-before=$(count "$T/alice.log" "bad signature")
-node "$AT" seal carol "$A" from="$(cut -d. -f1-3 <<<"$B")" kind=send to_agent=planner body="$X" >"$T/f.env"
+for m in mallory carol; do
+  out=$(node "$AT" seal "$m" "$A" from="${B%.*}" kind=send to_agent=planner body="$X" 2>&1)
+  check "A7 $m cannot seal a message claiming bob's address" grep -q "message sender does not match signing identity" <<<"$out"
+done
+# A signing identity cannot replace its receiving keys without re-establishing trust.
+mkdir "$T/bob-changed"
+python3 - "$T" <<'PYKEY'
+import json, sys
+from pathlib import Path
+root = Path(sys.argv[1])
+bob = json.loads((root / "bob/identity.json").read_text())
+replacement = json.loads((root / "mallory/identity.json").read_text())
+bob["kem_seed"] = replacement["kem_seed"]
+(root / "bob-changed/identity.json").write_text(json.dumps(bob))
+PYKEY
+node "$AT" seal bob-changed "$A" kind=send to_agent=planner body="$X" >"$T/f.env"
 node "$AT" post "$A" "$T/f.env" ip=10.1.1.2 >/dev/null
-check "A8 contact carol signs as contact bob: dropped (bad signature)" wait_for 10 logged "$T/alice.log" "bad signature" -gt "$before"
+check "A8 bob's signing key with a different receiving key: refused" wait_for 10 grep -q "bobmach presented a different key" "$T/alice.log"
 for kind in send ask list; do
   node "$AT" seal mallory "$A" kind=$kind to_agent=planner body="$X" >"$T/f.env"
   node "$AT" post "$A" "$T/f.env" ip=10.1.1.3 >/dev/null
@@ -208,21 +227,30 @@ la alice inbox --wait 1 >"$T/machine.out" 2>&1
 check "A9 nothing forged in alice's machine inbox" bash -c "! grep -q '$X' '$T/machine.out'"
 
 # Envelope limits and the drop secret.
-head -c 2048 /dev/urandom | { printf LA1; cat; } >"$T/ok.env"
-head -c 40000 /dev/urandom | { printf LA1; cat; } >"$T/big.env"
+node -e 'process.stdout.write(Buffer.from(require("node:fs").readFileSync(process.argv[1], "utf8"), "base64url"))' "$T/d.env" >"$T/ok.env"
+cp "$T/ok.env" "$T/big.env"
+truncate -s 40000 "$T/big.env"
 sendc() { curl -s -o /dev/null -w '%{http_code}' -X POST -H "cf-connecting-ip: 10.1.2.$1" "${@:2}"; }
-DROP=$(cut -d. -f4 <<<"$D")
-check "A10 send without the drop secret: 404" test "$(sendc 1 --data-binary @"$T/ok.env" "$RELAY/v1/send/$D_ID")" = 404
-check "A10 send with a wrong drop secret: 404" test "$(sendc 2 -H 'x-la-drop: AAAAAAAAAAAAAAAAAAAAAA' --data-binary @"$T/ok.env" "$RELAY/v1/send/$D_ID")" = 404
-check "A10 40 KB envelope: 413" test "$(sendc 3 -H "x-la-drop: $DROP" --data-binary @"$T/big.env" "$RELAY/v1/send/$D_ID")" = 413
-check "A10 40 KB envelope, chunked (no length): 413" test "$(sendc 4 -H "x-la-drop: $DROP" -H 'Transfer-Encoding: chunked' --data-binary @"$T/big.env" "$RELAY/v1/send/$D_ID")" = 413
-check "A10 not an envelope: 400" test "$(sendc 5 -H "x-la-drop: $DROP" --data-binary 'hello world, plain text' "$RELAY/v1/send/$D_ID")" = 400
-check "A10 mailbox that does not exist: 404" test "$(sendc 6 -H "x-la-drop: $DROP" --data-binary @"$T/ok.env" "$RELAY/v1/send/BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB")" = 404
+DROP=$(cut -d. -f5 <<<"$D")
+check "A10 send without the drop secret: 404" test "$(sendc 1 --data-binary @"$T/ok.env" "$RELAY/v2/send/$D_ID")" = 404
+check "A10 send with a wrong drop secret: 404" test "$(sendc 2 -H 'x-la-drop: AAAAAAAAAAAAAAAAAAAAAA' --data-binary @"$T/ok.env" "$RELAY/v2/send/$D_ID")" = 404
+check "A10 40 KB envelope: 413" test "$(sendc 3 -H "x-la-drop: $DROP" --data-binary @"$T/big.env" "$RELAY/v2/send/$D_ID")" = 413
+check "A10 40 KB envelope, chunked (no length): 413" test "$(sendc 4 -H "x-la-drop: $DROP" -H 'Transfer-Encoding: chunked' --data-binary @"$T/big.env" "$RELAY/v2/send/$D_ID")" = 413
+check "A10 not an envelope: 400" test "$(sendc 5 -H "x-la-drop: $DROP" --data-binary 'hello world, plain text' "$RELAY/v2/send/$D_ID")" = 400
+check "A10 mailbox that does not exist: 404" test "$(sendc 6 -H "x-la-drop: $DROP" --data-binary @"$T/ok.env" "$RELAY/v2/send/v2_BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB")" = 404
+
+check "A10 legacy route: 410" test "$(sendc 7 --data-binary @"$T/ok.env" "$RELAY/v1/send/$D_ID")" = 410
+printf 'LA1' | cat - <(tail -c +4 "$T/ok.env") >"$T/la1.env"
+check "A10 legacy envelope on the v2 route: 400" test "$(sendc 8 -H "x-la-drop: $DROP" --data-binary @"$T/la1.env" "$RELAY/v2/send/$D_ID")" = 400
+for offset in 4 5 6 7; do
+  python3 -c 'from pathlib import Path; import sys; b = bytearray(Path(sys.argv[1]).read_bytes()); b[int(sys.argv[3])] ^= 1; Path(sys.argv[2]).write_bytes(b)' "$T/ok.env" "$T/bad-header.env" "$offset"
+  check "A10 changed v2 header byte $offset: 400" test "$(sendc 9 -H "x-la-drop: $DROP" --data-binary @"$T/bad-header.env" "$RELAY/v2/send/$D_ID")" = 400
+done
 
 # Path tricks on the static and API routes: no file outside the fixed list, no 5xx, no stack traces.
 bad=""
-for p in "/../../etc/passwd" "/%2e%2e/%2e%2e/etc/passwd" "/agents.md/" "/agents.md/../identity.json" "/v1/send/$D_ID/x" "/v1/inbox/..%2F$D_ID" \
-  "/v1/inbox/$D_ID%2F..%2Fsend" "/v1/ack/$D_ID/../../inbox" "//v1//inbox//$D_ID" "/build/index.js" "/wrangler.toml" "/.env" "/v1/inbox/$D_ID?ts=1&sig=%00"; do
+for p in "/../../etc/passwd" "/%2e%2e/%2e%2e/etc/passwd" "/agents.md/" "/agents.md/../identity.json" "/v2/send/$D_ID/x" "/v2/inbox/..%2F$D_ID" \
+  "/v2/inbox/$D_ID%2F..%2Fsend" "/v2/ack/$D_ID/../../inbox" "//v2//inbox//$D_ID" "/build/index.js" "/wrangler.toml" "/.env" "/v2/inbox/$D_ID?ts=1&sig=%00"; do
   r=$(curl -s --path-as-is -w ' %{http_code}' -H 'cf-connecting-ip: 10.1.3.1' "$RELAY$p")
   code=${r##* }; body=${r% *}
   if [ "$code" -ge 500 ] || [ "$code" = 200 ] || grep -qi "panicked\|stack\|at .*\.rs" <<<"$body"; then bad="$bad $p=$code"; fi
@@ -233,10 +261,10 @@ check "A12 stats.json: counts only, no ids, addresses or IPs" python3 -c '
 import json, re, sys
 s = json.loads(sys.argv[1]); t = json.dumps(s)
 assert not re.search(r"[A-Za-z0-9_-]{43}|\b\d+\.\d+\.\d+\.\d+\b", t), t
-for bad in sys.argv[2:]: assert bad not in t, bad' "$S" "$A_ID" "$B_ID" "$D_ID" "la1." "127.0.0.1"
+for bad in sys.argv[2:]: assert bad not in t, bad' "$S" "$A_ID" "$B_ID" "$D_ID" "la2." "127.0.0.1"
 r=$(curl -s -o /dev/null -w '%{http_code} %{redirect_url}' -H 'x-forwarded-proto: http' "$RELAY/install.sh")
 check "A13 plain HTTP page: 301 to https ($r)" grep -q "^301 " <<<"$r"
-r=$(curl -s -w ' %{http_code}' -X POST -H 'x-forwarded-proto: http' -H "x-la-drop: $DROP" --data-binary @"$T/ok.env" "$RELAY/v1/send/$D_ID")
+r=$(curl -s -w ' %{http_code}' -X POST -H 'x-forwarded-proto: http' -H "x-la-drop: $DROP" --data-binary @"$T/ok.env" "$RELAY/v2/send/$D_ID")
 check "A13 plain HTTP API: refused before the mailbox ($r)" grep -q '"use https"} 403$' <<<"$r"
 
 # ---------- E. contact admission and the pi-intercom adapter ----------
@@ -258,10 +286,11 @@ la carol inbox --wait 2 >"$T/carol-inbox.out" 2>&1
 check "E2 carol got nothing through alice" bash -c "! grep -q '$X' '$T/carol-inbox.out' && ! grep -q 'in send .*-> carol' '$T/carol.log'"
 check "E2 alice forwarded nothing" bash -c "! grep -q 'out send -> carolmach (from intercom)\|out send -> bobmach (from intercom)' '$T/alice.log'"
 # A roster with 300 agents must not become 300 sessions on alice's broker.
-python3 -c 'import json; print(json.dumps([{"name": f"a{i}", "harness": "x\u001b[2J", "status": "idle"} for i in range(300)]))' >"$T/roster.json"
+python3 -c 'import json; print(json.dumps([{"name": f"a{i}", "harness": "x\u001b[2J" if i == 0 else "x"} for i in range(300)], separators=(",", ":")))' >"$T/roster.json"
 node "$AT" seal bob "$A" kind=roster body="$(cat "$T/roster.json")" >"$T/r.env"
-node "$AT" post "$A" "$T/r.env" ip=10.1.4.1 >/dev/null
-wait_for 15 grep -q "roster from bobmach: a0" "$T/alice.log"
+out=$(node "$AT" post "$A" "$T/r.env" ip=10.1.4.1)
+check "E3 the 300-agent roster fits in a valid v2 envelope" grep -q "^202 " <<<"$out"
+check "E3 the received roster is capped at the first 64 agents" wait_for 15 grep -qE 'roster from bobmach: a0,.*a63$' "$T/alice.log"
 sleep 3
 n=$(node "$AT" pi "$BROKER" lister 1 list | sed -n 's/^sessions //p' | python3 -c 'import json,sys; print(sum(n.startswith("bobmach/") for n in json.load(sys.stdin)))')
 check "E3 a 300-agent roster makes at most 64 sessions ($n)" test "${n:-999}" -le 64
@@ -275,7 +304,7 @@ import re, sys
 w = open(sys.argv[1], "rb").read()
 for i in sys.argv[2:]:
     pos = [m.start() for m in re.finditer(re.escape(i.encode()), w)]
-    assert pos and all(w[p-10:p] in (b"/v1/inbox/", b"/v1/drops/") or w[p-8:p] in (b"/v1/ack/", b"/v1/send/") or w[p-9:p] == b"/v1/send/" for p in pos), i' "$T/wire.bin" "$B_ID" "$A_ID"
+    assert pos and all(w[p-10:p] in (b"/v2/inbox/", b"/v2/drops/") or w[p-8:p] == b"/v2/ack/" or w[p-9:p] == b"/v2/send/" for p in pos), i' "$T/wire.bin" "$B_ID" "$A_ID"
 check "B2 relay log: no message text" bash -c "! grep -q '$SECRET' '$T/relay.log'"
 check "B3 relay storage: no message text anywhere" bash -c "! grep -raq '$SECRET' '$T/state'"
 check "B3 relay storage: per mailbox only drop-code hashes, times and counters; no mailbox id, no names" python3 -c '
@@ -292,52 +321,54 @@ for f in dbs:
     drops = db.execute("SELECT h, exp FROM drops").fetchall() if db.execute("SELECT 1 FROM sqlite_master WHERE name = \"drops\"").fetchone() else []
     assert len(drops) <= 64 and all(re.fullmatch(r"[A-Za-z0-9_-]{43}", h) and isinstance(e, int) for h, e in drops), drops
     rows = repr(db.execute("SELECT * FROM meta").fetchall()).encode() + repr(drops).encode() + b"".join(ct for (ct,) in db.execute("SELECT ct FROM msgs"))
-    for i in sys.argv[2:]: assert i.encode() not in rows, (f, i)' "$T/state" "$A_ID" "$B_ID" "$D_ID" "$(cut -d. -f2 <<<"$C")"
+    for i in sys.argv[2:]: assert i.encode() not in rows, (f, i)' "$T/state" "$A_ID" "$B_ID" "$D_ID" "$C_ID"
 # A malicious relay replays everything it carried to alice, after her daemon restarted.
 python3 - "$T/wire.bin" "$A_ID" "$T/replay" <<'PY'
 import os, re, sys
 w = open(sys.argv[1], "rb").read(); os.makedirs(sys.argv[3], exist_ok=True); n = 0
-for m in re.finditer(rb"POST /v1/send/" + re.escape(sys.argv[2].encode()) + rb" HTTP/1.1\r\n(.*?)\r\n\r\n", w, re.S):
+for m in re.finditer(rb"POST /v2/send/" + re.escape(sys.argv[2].encode()) + rb" HTTP/1.1\r\n(.*?)\r\n\r\n", w, re.S):
     h = dict(l.split(b": ", 1) for l in m.group(1).split(b"\r\n") if b": " in l)
     h = {k.lower(): v for k, v in h.items()}
     body = w[m.end():m.end() + int(h[b"content-length"])]
-    if body[:3] in (b"LA1", b"LA2"):
+    if body.startswith(b"LA2\0\x02\x01\0\0"):
         open(f"{sys.argv[3]}/{n}.bin", "wb").write(body); n += 1
 print(n)
 PY
-kill "$ALICE" 2>/dev/null; wait "$ALICE" 2>/dev/null
+kill -- "-$ALICE" 2>/dev/null || kill "$ALICE" 2>/dev/null
+wait "$ALICE" 2>/dev/null
 start_daemon alice; ALICE=$LAST
 wait_for 30 logged "$T/alice.log" "inbox: connected" -ge 2 || die "alice did not reconnect"
 sleep 2
 nrep=$(ls "$T/replay" | wc -l | tr -d ' ')
 [ "$nrep" -gt 0 ] || die "no envelope to alice captured on the wire"
 before=$(count "$T/alice.log" "dropped replay")
-for f in "$T"/replay/*.bin; do curl -s -o /dev/null -X POST -H "cf-connecting-ip: 10.1.5.1" -H "x-la-drop: $(cut -d. -f4 <<<"$A")" --data-binary @"$f" "$RELAY/v1/send/$A_ID"; done
+for f in "$T"/replay/*.bin; do curl -s -o /dev/null -X POST -H "cf-connecting-ip: 10.1.5.1" -H "x-la-drop: $(cut -d. -f5 <<<"$A")" --data-binary @"$f" "$RELAY/v2/send/$A_ID"; done
 check "B4 $nrep replayed envelopes after a restart: all dropped as replays" wait_for 20 logged "$T/alice.log" "dropped replay" -ge $((before + nrep))
 check "B4 the planner session got the secret once only" test "$(grep -c "$SECRET" "$T/pi-planner.out")" = 1
-before=$(count "$T/carol.log" "cannot decrypt")
-curl -s -o /dev/null -X POST -H "x-la-drop: $(cut -d. -f4 <<<"$C")" --data-binary @"$T/replay/0.bin" "$RELAY/v1/send/$(cut -d. -f2 <<<"$C")"
-check "B5 envelope for alice moved into carol's mailbox: cannot decrypt" wait_for 10 logged "$T/carol.log" "cannot decrypt" -gt "$before"
+before=$(count "$T/carol.log" "could not decrypt")
+curl -s -o /dev/null -X POST -H "x-la-drop: $(cut -d. -f5 <<<"$C")" --data-binary @"$T/replay/0.bin" "$RELAY/v2/send/$C_ID"
+check "B5 envelope for alice moved into carol's mailbox: cannot decrypt" wait_for 10 logged "$T/carol.log" "could not decrypt" -gt "$before"
 before=$(count "$T/alice.log" "stale message")
 node "$AT" seal bob "$A" kind=send to_agent=planner body=late ts_offset_ms=-176400000 >"$T/old.env"
 node "$AT" post "$A" "$T/old.env" ip=10.1.5.2 >/dev/null
 check "B6 envelope held back 49 h by the relay: dropped (stale)" wait_for 10 logged "$T/alice.log" "stale message" -gt "$before"
 python3 -c 'import sys; b = bytearray(open(sys.argv[1], "rb").read()); b[60] ^= 1; open(sys.argv[2], "wb").write(b)' "$T/replay/0.bin" "$T/tampered.bin"
-before=$(count "$T/alice.log" "cannot decrypt")
-curl -s -o /dev/null -X POST -H "x-la-drop: $(cut -d. -f4 <<<"$A")" --data-binary @"$T/tampered.bin" "$RELAY/v1/send/$A_ID"
-check "B7 one flipped byte: cannot decrypt" wait_for 10 logged "$T/alice.log" "cannot decrypt" -gt "$before"
+before=$(count "$T/alice.log" "could not decrypt")
+curl -s -o /dev/null -X POST -H "x-la-drop: $(cut -d. -f5 <<<"$A")" --data-binary @"$T/tampered.bin" "$RELAY/v2/send/$A_ID"
+check "B7 one flipped byte: cannot decrypt" wait_for 10 logged "$T/alice.log" "could not decrypt" -gt "$before"
 
 # ---------- C. invites ----------
 inv() { la ivy invite --no-service 2>/dev/null | sed -n 's/^address: *//p'; }
 contacts() { la ivy contact ls | wc -l | tr -d ' '; }
-I=$(inv); I4=$(cut -d. -f1-4 <<<"$I"); CODE=$(cut -d. -f5 <<<"$I")
+I=$(inv); I4=$(cut -d. -f1-5 <<<"$I"); CODE=$(cut -d. -f6 <<<"$I")
 files=()
 for i in $(seq 1 12); do
   la "r$i" init "r$i" >/dev/null
   node "$AT" seal "$T/r$i" "$I4" kind=hello full=1 body="r$i" invite="$CODE" >"$T/r$i.env"; files+=("$T/r$i.env")
 done
-node "$AT" race "$I4" "${files[@]}" >/dev/null
-wait_for 20 logged "$T/ivy.log" "contact request" -ge 11
+out=$(node "$AT" race "$I4" "${files[@]}")
+check "C1 all 12 racing hellos reached the relay" test "$(grep -o 202 <<<"$out" | wc -l)" -eq 12
+check "C1 the other 11 racing hellos create requests" wait_for 20 logged "$T/ivy.log" "contact request" -ge 11
 check "C1 12 joins race one invite: exactly one is added ($(contacts) contacts)" test "$(contacts)" = 1
 la dave join ivy "$I" --me dave --no-service >/dev/null 2>&1
 check "C2 a spent invite: only a contact request" bash -c "sleep 2; grep -q 'contact request .* from \"dave\"' '$T/ivy.log' && [ \$(LETAGENTS_HOME='$T/ivy' '$BIN' contact ls | wc -l) = 1 ]"
@@ -345,23 +376,24 @@ I=$(inv)
 python3 -c 'import json,sys; p=sys.argv[1]; d=json.load(open(p)); json.dump({k: 1 for k in d}, open(p, "w"))' "$T/ivy/invites.json"
 la erin join ivy "$I" --me erin --no-service >/dev/null 2>&1
 check "C3 an expired invite: only a contact request" bash -c "sleep 2; grep -q 'contact request .* from \"erin\"' '$T/ivy.log' && [ \$(LETAGENTS_HOME='$T/ivy' '$BIN' contact ls | wc -l) = 1 ]"
-I=$(inv); I4=$(cut -d. -f1-4 <<<"$I")
+I=$(inv); I4=$(cut -d. -f1-5 <<<"$I")
 for i in $(seq 1 10); do
   node "$AT" seal mallory "$I4" kind=hello full=1 body=guess invite="$(head -c 16 /dev/urandom | base64 | tr '+/' '-_' | tr -d '=')" | node "$AT" post "$I4" - ip=10.1.6.1 >/dev/null
 done
 check "C4 10 guessed codes: none added" bash -c "sleep 3; [ \$(LETAGENTS_HOME='$T/ivy' '$BIN' contact ls | wc -l) = 1 ]"
 # Tampered invites: each field changed in transit.
-IFS=. read -r _ isig ibox idrop icode <<<"$I"
-MSIG=$(cut -d. -f2 <<<"$M"); MBOX=$(cut -d. -f3 <<<"$M")
-out=$(la t1 join ivy "la1.$isig.$ibox.AAAAAAAAAAAAAAAAAAAAAA.$icode" --me t1 --no-service 2>&1)
+IFS=. read -r _ isig ibox ikem idrop icode <<<"$I"
+MSIG=$(cut -d. -f2 <<<"$M"); MBOX=$(cut -d. -f3 <<<"$M"); MKEM=$(cut -d. -f4 <<<"$M")
+out=$(la t1 join ivy "la2.$isig.$ibox.$ikem.AAAAAAAAAAAAAAAAAAAAAA.$icode" --me t1 --no-service 2>&1)
 check "C5 drop changed: the relay refuses (404)" grep -q "404" <<<"$out"
-out=$(la t2 join ivy "la1.$MSIG.$ibox.$idrop.$icode" --me t2 --no-service 2>&1)
+out=$(la t2 join ivy "la2.$MSIG.$ibox.$ikem.$idrop.$icode" --me t2 --no-service 2>&1)
 check "C5 sig changed: the relay refuses (404)" grep -q "404" <<<"$out"
-before=$(count "$T/ivy.log" "cannot decrypt")
-la t3 join ivy "la1.$isig.$MBOX.$idrop.$icode" --me t3 --no-service >/dev/null 2>&1
-check "C5 box changed: ivy cannot decrypt it (and mallory's box gets nothing)" wait_for 10 logged "$T/ivy.log" "cannot decrypt" -gt "$before"
-last=${icode: -1}; [ "$last" = A ] && new=B || new=A
-la t4 join ivy "la1.$isig.$ibox.$idrop.${icode%?}$new" --me t4 --no-service >/dev/null 2>&1
+out=$(la t3 join ivy "la2.$isig.$MBOX.$ikem.$idrop.$icode" --me t3 --no-service 2>&1)
+check "C5 box changed: the derived mailbox does not exist (404)" grep -q 404 <<<"$out"
+out=$(la tk join ivy "la2.$isig.$ibox.$MKEM.$idrop.$icode" --me tk --no-service 2>&1)
+check "C5 encapsulation key changed: the derived mailbox does not exist (404)" grep -q 404 <<<"$out"
+first=${icode:0:1}; [ "$first" = A ] && new=B || new=A
+la t4 join ivy "la2.$isig.$ibox.$ikem.$idrop.$new${icode:1}" --me t4 --no-service >/dev/null 2>&1
 check "C5 code changed: only a contact request" wait_for 10 grep -q 'contact request .* from "t4"' "$T/ivy.log"
 # An intercepted invite: the thief joins first. One contact is added, ivy's human is told, and the real
 # joiner's hello becomes a request (so the theft shows).
@@ -376,7 +408,7 @@ check "C6 the real joiner is a visible contact request" grep -q 'contact request
 # Request hijack: mallory picks a message id that starts with the real joiner's request id.
 RID=$(la ivy requests | awk '/"real"/ {print $1}')
 REAL_SAFETY=$(la ivy requests | awk '/"real"/ {$1=""; $2=""; print}' | xargs)
-node "$AT" seal mallory "$(cut -d. -f1-4 <<<"$I")" kind=hello full=1 body=real id="${RID}-0000-4000-8000-000000000000" | node "$AT" post "$(cut -d. -f1-4 <<<"$I")" - ip=10.1.6.2 >/dev/null
+node "$AT" seal mallory "$(cut -d. -f1-5 <<<"$I")" kind=hello full=1 body=real id="${RID}-0000-4000-8000-000000000000" | node "$AT" post "$(cut -d. -f1-5 <<<"$I")" - ip=10.1.6.2 >/dev/null
 wait_for 10 logged "$T/ivy.log" 'contact request .* from "real"' -ge 2
 check "C7 mallory cannot replace request $RID (still the real joiner's safety number)" bash -c "LETAGENTS_HOME='$T/ivy' '$BIN' requests | grep '^$RID ' | grep -q '$REAL_SAFETY'"
 
@@ -420,10 +452,10 @@ assert all("error" in r[i] for i in (5, 6, 7, 8)), [r[i] for i in (5, 6, 7, 8)]'
 
 # ---------- G. per-contact drop codes ----------
 # Each of alice's contacts writes to her with its own drop code. Removing carol deletes her code at the relay.
-field() { python3 -c 'import json,sys; c=json.load(open(sys.argv[1])).get(sys.argv[2], {}); print(c.get(sys.argv[3], "") if sys.argv[3] != "code" else c["address"].split(".")[3])' "$T/$1/contacts.json" "$2" "$3"; }
+field() { python3 -c 'import json,sys; c=json.load(open(sys.argv[1])).get(sys.argv[2], {}); print(c.get(sys.argv[3], "") if sys.argv[3] != "code" else c["address"].split(".")[4])' "$T/$1/contacts.json" "$2" "$3"; }
 moved() { [ "$(field "$1" "$2" our_drop_ok)" = True ]; }
 check "G0 bob and carol confirmed their own drop codes with alice (both ways)" wait_for 30 bash -c "$(declare -f field moved); T='$T'; moved alice bobmach && moved alice carolmach && moved bob alicemach && moved carol alicemach"
-SHARED=$(cut -d. -f4 <<<"$A")
+SHARED=$(cut -d. -f5 <<<"$A")
 CCODE=$(field carol alicemach code); BCODE=$(field bob alicemach code)
 check "G1 carol and bob write with codes of their own, not the shared one" test -n "$CCODE" -a "$CCODE" != "$SHARED" -a "$CCODE" != "$BCODE" -a "$BCODE" != "$SHARED"
 # Impersonation with another contact's code: the code lets bob drop mail, it does not make him carol.
@@ -431,10 +463,8 @@ X=$(mark impersonate)
 node "$AT" seal bob "$A" kind=send to_agent=planner from_agent=worker body="$X" >"$T/g.env"
 out=$(node "$AT" post "$A" "$T/g.env" drop="$CCODE" ip=10.1.7.1)
 check "G2 bob drops mail with carol's code (relay: $out); alice's planner gets it as bob's" wait_for 10 bash -c "grep '$X' '$T/pi-planner.out' | grep -q 'verified bobmach/worker' && ! grep '$X' '$T/pi-planner.out' | grep -q carolmach"
-before=$(count "$T/alice.log" "bad signature")
-node "$AT" seal bob "$A" from="$(cut -d. -f1-3 <<<"$C")" kind=send to_agent=planner body="$X-2" >"$T/g.env"
-node "$AT" post "$A" "$T/g.env" drop="$CCODE" ip=10.1.7.2 >/dev/null
-check "G2 bob signs as carol and uses carol's code: dropped (bad signature)" wait_for 10 logged "$T/alice.log" "bad signature" -gt "$before"
+out=$(node "$AT" seal bob "$A" from="${C%.*}" kind=send to_agent=planner body="$X-2" 2>&1)
+check "G2 a drop code cannot let bob sign as carol" grep -q "message sender does not match signing identity" <<<"$out"
 A_CAROL=$(field alice carolmach code); A_BOB=$(field alice bobmach code)
 node "$AT" seal bob "$A" kind=receipt reply_to=x drop="$(head -c 16 /dev/urandom | base64 | tr '+/' '-_' | tr -d '=')" body='{"status":"queued"}' >"$T/g.env"
 node "$AT" post "$A" "$T/g.env" ip=10.1.7.3 >/dev/null
@@ -442,10 +472,12 @@ check "G2 bob's drop field changes only how alice reaches bob, never carol" wait
 node "$AT" seal bob "$A" kind=receipt reply_to=x drop="$(field bob alicemach our_drop)" body='{"status":"queued"}' >"$T/g.env"
 node "$AT" post "$A" "$T/g.env" ip=10.1.7.4 >/dev/null
 wait_for 10 bash -c "$(declare -f field); T='$T'; [ \"\$(field alice bobmach code)\" = '$(field bob alicemach our_drop)' ]" || die "bob's code at alice not restored"
+# Capture the table which still holds carol's drop code.
+oldtable=$(node "$AT" capture "$T/wire.bin" POST "/v2/drops/$A_ID" last)
 # alice removes carol.
 out=$(la alice remove carolmach 2>&1)
 check "G3 alice removes carol: the relay table is updated ($out)" grep -q "refuses its drop code" <<<"$out"
-check "G3 every remaining contact has its own code, so the shared code was replaced" test "$(addr alice | cut -d. -f4)" != "$SHARED"
+check "G3 every remaining contact has its own code, so the shared code was replaced" test "$(addr alice | cut -d. -f5)" != "$SHARED"
 node "$AT" seal carol "$A" kind=send to_agent=planner body="$X-3" >"$T/g.env"
 out=$(node "$AT" post "$A" "$T/g.env" drop="$CCODE" ip=10.1.7.5)
 check "G3 removed carol's send with her own code: refused at the relay, nothing stored ($out)" grep -q '^404 ' <<<"$out"
@@ -458,15 +490,8 @@ X=$(mark after)
 out=$(la bob send alicemach/planner "$X" --as worker 2>&1)
 check "G3 control: bob still reaches alice's planner ($out)" wait_for 15 grep -q "$X" "$T/pi-planner.out"
 # A relay operator (or anyone with the wire) replays alice's first table, which still held carol's code.
-python3 - "$T/wire.bin" "$A_ID" "$T/oldtable" <<'PY'
-import re, sys
-w = open(sys.argv[1], "rb").read()
-m = re.search(rb"POST (/v1/drops/" + re.escape(sys.argv[2].encode()) + rb"\?[^ ]*) HTTP/1.1\r\n(.*?)\r\n\r\n", w, re.S)
-h = {k.lower(): v for k, v in (l.split(b": ", 1) for l in m.group(2).split(b"\r\n") if b": " in l)}
-open(sys.argv[3] + ".path", "wb").write(m.group(1)); open(sys.argv[3] + ".body", "wb").write(w[m.end():m.end() + int(h[b"content-length"])])
-PY
-out=$(curl -s -w ' %{http_code}' -X POST -H 'cf-connecting-ip: 10.1.7.7' -H 'content-type: application/json' --data-binary @"$T/oldtable.body" "$RELAY$(cat "$T/oldtable.path")")
-check "G4 alice's old table (with carol's code) replayed from the wire: refused ($out)" grep -q '401$' <<<"$out"
+out=$(node "$AT" get "$oldtable" ip=10.1.7.7 | sed -n '1p;$p' | tr -d '\n')
+check "G4 alice's old table (with carol's code) replayed from the wire: refused ($out)" grep -qx '401{"error":"replayed"}' <<<"$out"
 out=$(node "$AT" post "$A" "$T/g.env" drop="$CCODE" ip=10.1.7.8)
 check "G4 carol's code is still refused after the replay ($out)" grep -q '^404 ' <<<"$out"
 # The table is bounded and only the mailbox key can change it.
@@ -475,7 +500,7 @@ check "G5 65 drop codes for one mailbox: refused ($out)" grep -q '^400 .*too man
 out=$(node "$AT" drops dana n=64 ip=10.1.7.10)
 check "G5 64 drop codes: accepted ($out)" grep -q '^200 .*"drops":64' <<<"$out"
 out=$(node "$AT" drops dana n=1 sign_with=mallory ip=10.1.7.11)
-check "G5 mallory replaces dana's table: bad signature ($out)" grep -q '^401 .*bad signature' <<<"$out"
+check "G5 mallory replaces dana's table: bad signature ($out)" grep -q '^401 .*bad auth' <<<"$out"
 ts=$(($(date +%s) * 1000 - 60000))
 out=$(node "$AT" drops dana n=1 ts=$ts ip=10.1.7.12)
 check "G5 a table update older than the last one: replayed ($out)" grep -q '^401 .*replayed' <<<"$out"
@@ -590,7 +615,8 @@ check "H14 exclusive: the plain CLI (machine inbox) -> xg refused" grep -q "excl
 out=$(la alice invite --no-service --agent guide 2>&1)
 check "H15 invite --agent guide while guide serves xg: refused" grep -q "already bound to contact xg" <<<"$out"
 # The binding is in contacts.json: a restarted daemon enforces it at once.
-kill "$ALICE" 2>/dev/null; wait "$ALICE" 2>/dev/null
+kill -- "-$ALICE" 2>/dev/null || kill "$ALICE" 2>/dev/null
+wait "$ALICE" 2>/dev/null
 start_daemon alice; ALICE=$LAST
 wait_for 30 logged "$T/alice.log" "inbox: connected" -ge 3 || die "alice did not reconnect"
 node "$AT" watch "$T/alice/daemon.sock" guide 300 >"$T/guide2.out" 2>&1 &
@@ -614,8 +640,39 @@ c = json.load(open(sys.argv[1]))["yg"]
 assert c["bind"] == {"agent": "helper"} and c["note"] == "visitor" and c["rules"][0]["to"] == "helper" and c["rules"][1]["allow"] == [], c' "$T/alice/contacts.json"
 check "H18 wire: no binding, agent name or note left alice's machine" bash -c "! grep -aqE 'external engineer|visitor|guide|helper' '$T/wire.bin'"
 
+# ---------- J. regressions at the zero-install client boundary ----------
+js() { LETAGENTS_HOME="$T/js" node - "$@" <"$ROOT/web/la.mjs"; }
+la js init js >/dev/null || die "init JS identity"
+J=$(addr js)
+JI=$(la js invite --no-service --agent guide | sed -n 's/^address: *//p')
+[[ $JI = la2.* ]] || die "issue JS invite"
+# Mint a known valid first hello with the shared core and give it the invite's own drop code.
+node "$AT" seal mallory "${JI%.*}" kind=hello full=1 body=visitor invite="${JI##*.}" |
+  node "$AT" post "${JI%.*}" - ip=10.1.9.1 >/dev/null
+node "$AT" seal mallory "$J" kind=list |
+  node "$AT" post "$J" - ip=10.1.9.1 >/dev/null
+node "$AT" seal mallory "$J" kind=send from_agent=visitor to_agent=vault body=JS-BLOCKED |
+  node "$AT" post "$J" - ip=10.1.9.1 >/dev/null
+node "$AT" seal mallory "$J" kind=send from_agent=visitor to_agent=guide body=JS-ALLOWED |
+  node "$AT" post "$J" - ip=10.1.9.1 >/dev/null
+# An envelope for dana has a valid public header, but the JS client cannot open it.
+node "$AT" post "$J" "$T/d.env" ip=10.1.9.1 >/dev/null
+LA_NO_WS=1 js inbox --as guide >"$T/js.out" 2>"$T/js.err"
+check "J1 JS enforces bound invites (denies list and other agents, allows the bound agent)" bash -c '
+  grep -q "refused list .*may not list" "$2" &&
+  grep -q "refused send .*may not send vault" "$2" &&
+  grep -q "JS-ALLOWED" "$1" && ! grep -q "JS-BLOCKED" "$1"
+' _ "$T/js.out" "$T/js.err"
+check "J2 JS reports the undecryptable envelope" grep -q 'could not open envelope' "$T/js.err"
+out=$(node "$AT" get "$(node "$AT" login js)" ip=10.1.9.2 | tail -1)
+check "J2 JS acks the processed messages but leaves the undecryptable envelope queued" python3 -c '
+import json, sys
+from pathlib import Path
+assert [m["ct"] for m in json.loads(sys.argv[1])["msgs"]] == [Path(sys.argv[2]).read_text()]
+' "$out" "$T/d.env"
+
 # ---------- A. last: a flood of one mailbox is cut at 60 a minute ----------
-codes=$(for i in $(seq 1 64); do curl -s -o /dev/null -w '%{http_code}\n' -X POST -H "cf-connecting-ip: 10.3.$i.1" -H "x-la-drop: $DROP" --data-binary @"$T/ok.env" "$RELAY/v1/send/$D_ID"; done | sort | uniq -c | tr -s ' ' | tr '\n' ',')
+codes=$(for i in $(seq 1 64); do curl -s -o /dev/null -w '%{http_code}\n' -X POST -H "cf-connecting-ip: 10.3.$i.1" -H "x-la-drop: $DROP" --data-binary @"$T/ok.env" "$RELAY/v2/send/$D_ID"; done | sort | uniq -c | tr -s ' ' | tr '\n' ',')
 check "A14 64 sends to one mailbox from 64 IPs in a minute: the rest get 429 ($codes)" grep -q "429" <<<"$codes"
 
 finish

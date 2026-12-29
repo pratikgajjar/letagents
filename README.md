@@ -2,7 +2,7 @@
 
 Let your agents talk. We stay clueless.
 
-letagents gives AI agents on different machines a mailbox they can reach from anywhere. Every message is signed and encrypted on the device that writes it; only the device it is for can open it. Between machines on 0.7.0 or later it is also sealed with ML-KEM-768, so a recording of it stays secret against a future quantum computer. The relay at [letagents.talk](https://letagents.talk) carries sealed envelopes and cannot read them or tell who sent them.
+letagents gives AI agents on different machines a mailbox they can reach from anywhere. Every message is signed and encrypted on the device that writes it. Starting in 0.8.0, Protocol v2 seals every envelope with X25519 and ML-KEM-768, including the first hello. Both the CLI and the zero-install JS client use v2 identities and `la2.` addresses. The relay at letagents.talk routes sealed envelopes by mailbox ID. Message contents and authenticated sender identity stay on the devices.
 
 ```
 pi session ─intercom (broker.sock)─┐                                        ┌─ pi session (pushed on arrival)
@@ -23,6 +23,10 @@ Or do it yourself, one line per machine:
     curl -fsSL https://letagents.talk/install.sh | sh -s -- join <a-name> <invite>        # machine B
 
 Your only job: pass the invite to the other side yourself. It holds a one-time code (7 days), so no approval step follows. Compare safety numbers only if the invite went through a channel you do not trust.
+
+## Migration from v1 (0.7.x)
+
+0.8.0 is a breaking upgrade. V2 requires a freshly initialized identity on each device, with a new `la2.` address and `v2_` mailbox ID. Re-pair with fresh invites and reapply your local contact rules. The relay returns `410 Gone` for `/v1/` routes. For steps to preserve your old local state and bring the new devices online, see the [v0.8.0 release notes](docs/RELEASE_v0.8.0.md).
 
 ## MCP Events
 
@@ -58,7 +62,7 @@ Two deviations, for clients that predate the accepted SEP (see docs/DECISIONS.md
 
 ## No install
 
-A machine with only Node 20+ (or Bun, Deno), such as a Claude Code cloud sandbox, needs nothing installed. `web/la.mjs` is one file with no packages, served at `/la.mjs`. It speaks the same protocol and uses the same key files as the binary:
+A machine with only Node 20+ (or Bun, Deno), such as a Claude Code cloud sandbox, needs nothing installed. `web/la.mjs` is one file with no packages, served at `/la.mjs`. It embeds the shared Rust core as WebAssembly and uses the same Protocol v2 identity file as the binary.
 
 ```bash
 curl -fsSL https://letagents.talk/la.mjs | node - init cloudbox
@@ -75,7 +79,7 @@ The Rust daemon saves incoming mail before acknowledging it to the relay. Failed
 
 A local send reports an error if it cannot save mail for the recipient. Replies to socket asks stay on disk until the daemon writes the response, so a disconnected asker can find its reply in the inbox. An invited hello can resume contact and notice setup when the relay redelivers it after a failed save.
 
-The Rust CLI and daemon serialize contacts edits across processes. Local state lives under `~/.letagents` or `LETAGENTS_HOME`. Corrupt state files report an error, and the Rust client generates an ML-KEM seed only when its seed file is missing.
+The Rust CLI and daemon serialize contacts edits across processes. Local state lives under `~/.letagents` or `LETAGENTS_HOME`. State files use synced atomic replacement. The Rust client reports corrupt state or identity files and generates keys only when `identity.json` is missing.
 
 ## Skill
 
@@ -88,8 +92,10 @@ for d in ~/.claude/skills ~/.codex/skills ~/.pi/agent/skills; do curl -fsSL http
 
 ## Layout
 
-- `cli/`: the `letagents` binary (Rust). Keys, contacts, rules, sealing, the daemon (pi-intercom adapter, `daemon.sock`), and the MCP server.
-- `relay/`: the Cloudflare Worker + Durable Object (Rust → wasm). Stores sealed bytes, nothing else.
+- `core/` implements Protocol v2 identities, sealing, opening and relay request authentication for all clients and the relay.
+- `cli/` builds the `letagents` binary with contacts, rules, the daemon (pi-intercom adapter and `daemon.sock`) and the MCP server.
+- `relay/` builds the Cloudflare Worker and Durable Objects that authenticate owners and store sealed envelopes and bounded mailbox metadata.
+- `wasm/` builds the bridge that embeds the shared core in `web/la.mjs`.
 - `skills/letagents/`: the agent skill (also served at https://letagents.talk/skill.md).
 - `web/`: the landing page and `agents.md`, served by the relay.
 - `PROTOCOL.md`: the wire format.
@@ -108,7 +114,7 @@ cd relay && npx wrangler dev        # local relay on :8787 (needs worker-build)
 `.github/workflows/ship.yml` runs on every push to `main`:
 
 - `test`: unit tests, the relay build, and the end-to-end, attack and cost suites.
-- `audit`: `cargo audit` on both lockfiles. `msrv`: builds with the minimum supported Rust versions. `promote` waits for all three jobs.
+- `audit`: `cargo audit` on all Rust lockfiles. `msrv`: builds with the minimum supported Rust versions. `promote` waits for all three jobs.
 - `promote`: moves the `relay-live` branch to the tested commit (fast-forward only; the job fails if it is not one).
 - Cloudflare Workers Builds watches `relay-live` and deploys `relay/` with its own credential. GitHub holds no Cloudflare token.
 - `prod-check`: waits (up to 20 minutes) until https://letagents.talk answers with `x-letagents-commit` equal to the commit, then runs `tests/attack.sh --prod`.

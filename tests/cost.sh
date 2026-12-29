@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Cost check: Durable Object requests of the old and the new client and relay, same scenario, same clock.
+# Cost check: Durable Object requests with periodic versus event-driven v2 clients and relays, same scenario, same clock.
 #
 # Two local relays (wrangler dev), each with three daemons (a, b, c, all contacts of each other):
-#   base: the client of $BASE_REV (default v0.6.0) with its roster and presence intervals divided by $SPEEDUP,
-#         and the relay with STATS_FLUSH_MS=0 (one Stats request per envelope, as before the batching).
+#   base: this tree's v2 client with unconditional 10-minute roster polling and presence pushes on each
+#         roster change, plus STATS_FLUSH_MS=0 (one Stats request per envelope).
 #   new:  this tree's client with LETAGENTS_TEST_SPEEDUP=$SPEEDUP, and the relay with its stats flush interval
 #         divided by $SPEEDUP.
 # Both run the same scripted hour (WINDOW seconds of wall time): agents come and go on a and b, b writes to
@@ -15,7 +15,7 @@
 #   tests/cost.sh                       # builds both clients first
 #   SPEEDUP=20 WINDOW=180 tests/cost.sh # defaults
 #
-# Needs: cargo, git, node (npx), worker-build, python3, curl.
+# Needs: cargo, node (npx), worker-build, python3, curl.
 set -u
 set -m
 
@@ -25,7 +25,6 @@ PIDS=()
 FAILS=0
 SPEEDUP=${SPEEDUP:-20}
 WINDOW=${WINDOW:-180}
-BASE_REV=${BASE_REV:-v0.6.0}
 MIN_CUT=${MIN_CUT:-70}
 # Every CHURN s, a or b (in turn) gets a new agent and loses the one from two rounds before. So each machine's
 # set of agents changes every 2 x CHURN s: with the defaults, every 20 min of use (3 times an hour).
@@ -55,17 +54,50 @@ count() { grep -c -- "$2" "$1" 2>/dev/null || true; }
 # ---------- clients ----------
 cargo build --locked -q --manifest-path "$ROOT/cli/Cargo.toml" || die "cli build"
 NEW_BIN=$ROOT/cli/target/debug/letagents
-git -C "$ROOT" rev-parse -q --verify "$BASE_REV^{commit}" >/dev/null \
-  || git -C "$ROOT" fetch -q --depth 1 origin "refs/tags/$BASE_REV:refs/tags/$BASE_REV" || die "fetch $BASE_REV"
-mkdir -p "$T/base-src"
-git -C "$ROOT" archive "$BASE_REV" cli | tar -x -C "$T/base-src" || die "checkout $BASE_REV"
-# The old intervals, divided by SPEEDUP: a list to every contact every 600 s, a presence check every 30 s.
-sed -i.orig \
-  -e "s/^const ROSTER_REFRESH: Duration = Duration::from_secs(600);/const ROSTER_REFRESH: Duration = Duration::from_millis($((600000 / SPEEDUP)));/" \
-  -e "s/^const PRESENCE_CHECK: Duration = Duration::from_secs(30);/const PRESENCE_CHECK: Duration = Duration::from_millis($((30000 / SPEEDUP)));/" \
-  "$T/base-src/cli/src/daemon.rs"
-[ "$(grep -c "Duration::from_millis($((600000 / SPEEDUP)))\|Duration::from_millis($((30000 / SPEEDUP)))" "$T/base-src/cli/src/daemon.rs")" = 2 ] || die "could not speed up the $BASE_REV client"
-CARGO_TARGET_DIR=$ROOT/cli/target/cost-base cargo build --locked -q --manifest-path "$T/base-src/cli/Cargo.toml" || die "build $BASE_REV client"
+# Recreate the old scheduling behavior on the same v2 client so both runs use the current wire format.
+mkdir -p "$T/base-src"/{cli,core}
+for crate in cli core; do cp -R "$ROOT/$crate/"{Cargo.toml,Cargo.lock,src} "$T/base-src/$crate/"; done
+python3 - "$T/base-src/cli/src/daemon.rs" <<'PYBASE' || die "set up periodic baseline"
+import sys
+from pathlib import Path
+p = Path(sys.argv[1]); text = p.read_text()
+old = "const ROSTER_REFRESH: Duration = Duration::from_secs(6 * 3600);"
+assert text.count(old) == 1
+text = text.replace(old, "const ROSTER_REFRESH: Duration = Duration::from_secs(600);")
+old = "Why::Refresh => !unanswered"
+assert text.count(old) == 1
+text = text.replace(old, "Why::Refresh => true")
+text = text.replace("let jitter = 0.9 + 0.2 * random_fraction();", "let jitter = 1.0;")
+start = text.index("async fn presence_loop(")
+end = text.index("\n/// An unsolicited roster", start)
+text = text[:start] + """async fn presence_loop(hub: Arc<Hub>) {
+    let mut last = None;
+    loop {
+        tokio::time::sleep(timing(PRESENCE_CHECK)).await;
+        let roster = hub.local_roster().await;
+        let key = roster_key(&roster);
+        if last.as_ref() == Some(&key) {
+            continue;
+        }
+        last = Some(key);
+        let all = store::contacts();
+        for (name, contact) in &all {
+            if store::may_see_roster(contact) {
+                let theirs = roster_for(&roster, name, &all);
+                let _ = hub.send_roster(name, &theirs, None).await;
+            }
+        }
+    }
+}
+""" + text[end:]
+start = text.index("    /// Should it get a presence push")
+end = text.index("\n}", start)
+text = text[:start] + text[end:]
+text = text.replace("const PRESENCE_GAP: Duration = Duration::from_secs(60);\n", "")
+text = text.replace("random_fraction, ", "")
+p.write_text(text)
+PYBASE
+CARGO_TARGET_DIR="$ROOT/cli/target/cost-base" cargo build --locked -q --manifest-path "$T/base-src/cli/Cargo.toml" || die "build periodic v2 client"
 BASE_BIN=$ROOT/cli/target/cost-base/debug/letagents
 
 # ---------- relays ----------
@@ -88,8 +120,13 @@ NEW_RELAY=$URL
 run() {
   local name=$1 bin=$2 url=$3 D=$T/$1
   mkdir -p "$D/pi" "$D/codex"
-  la() { local m=$1; shift; LETAGENTS_HOME="$D/$m" PI_CODING_AGENT_DIR="$D/pi" CODEX_HOME="$D/codex" \
-    LETAGENTS_RELAY="$url" LETAGENTS_AUTH_HOST=letagents.talk LETAGENTS_TEST_SPEEDUP=$SPEEDUP "$bin" "$@"; }
+  la() {
+    local m=$1; shift
+    local -a invoke=("$bin")
+    [[ "$1" != daemon ]] || invoke=(exec "$bin")
+    LETAGENTS_HOME="$D/$m" PI_CODING_AGENT_DIR="$D/pi" CODEX_HOME="$D/codex" \
+      LETAGENTS_RELAY="$url" LETAGENTS_AUTH_HOST=letagents.talk LETAGENTS_TEST_SPEEDUP=$SPEEDUP "${invoke[@]}" "$@"
+  }
   # op <machine> <op> <agent>: one daemon.sock request (hello: the agent is here; bye: it left)
   op() { python3 - "$D/$1/daemon.sock" "$2" "$3" <<'PY'
 import json, socket, struct, sys
@@ -150,7 +187,7 @@ echo "  billed (WebSocket messages 20:1): base $BASE, new $NEW, cut $CUT %"
 echo "  raw (every DO event 1:1):         base $(cat "$T/base.count"), new $(cat "$T/new.count"), cut $RAW_CUT %"
 paste "$T/base.kinds" "$T/new.kinds" | sed 's/^/     base|new: /'
 for n in base new; do
-  limited=$(grep -c "/v1/.* 429" "$T/$n-relay.log")
+  limited=$(grep -c "/v2/.* 429" "$T/$n-relay.log")
   [ "$limited" = 0 ] || fail "$n run hit a rate limit $limited times (the counts are not comparable)"
 done
 if [ "$CUT" -ge "$MIN_CUT" ]; then ok "billed DO requests cut by $CUT % (at least $MIN_CUT %)"; else fail "billed DO requests cut by only $CUT % (want $MIN_CUT %)"; fi
@@ -196,7 +233,7 @@ fi
 for p in a b c; do kill "$(cat "$D/$p.pid")" 2>/dev/null; done
 sleep 5
 for n in new base; do
-  accepted=$(grep -c "POST /v1/send/.* 202" "$T/$n-relay.log")
+  accepted=$(grep -c "POST /v2/send/v2_.* 202" "$T/$n-relay.log")
   stats=$(curl -fsS "$( [ $n = new ] && echo "$NEW_RELAY" || echo "$BASE_RELAY")/stats.json?$n")
   if python3 -c 'import json,sys; s=json.loads(sys.argv[1]); n=int(sys.argv[2]); assert s["messages_total"] == n == sum(s["messages"]), (s["messages_total"], sum(s["messages"]), n)' "$stats" "$accepted"; then
     ok "stats.json ($n relay): messages_total = sum per hour = $accepted accepted envelopes"

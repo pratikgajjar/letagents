@@ -2,7 +2,7 @@
 
 Each entry: the decision, the reason, and what would change it. Newest first.
 
-## 16. Save incoming mail before acknowledging it
+## 17. Save incoming mail before acknowledging it
 
 The Rust daemon saves deliverable mail and its message ID in one spool update. The update syncs the new file, renames it, then syncs the directory. Rename is the commit point for caller state. A failure before rename keeps the old state and leaves the relay envelope eligible for redelivery. A directory sync failure after rename logs a warning because the new name may be lost in a crash.
 
@@ -14,9 +14,19 @@ Durable inbound decisions run in relay arrival order, so contact admission, rout
 
 An invite redemption record reserves the code hash for the verified hello ID and sender keys before spending the invite. It keeps the drop and binding needed to retry a failed contact write. The recorded admission lets the same hello commit its notice and schedule setup after a failed spool write, even when the contact already exists.
 
-The Rust CLI and daemon hold the same exclusive file lock across contacts read-modify-write operations. State files use uniquely named private temporary files and synced atomic replacement. Missing optional state starts empty, and corrupt state surfaces an error. An ML-KEM seed is generated only if its file is absent. The Rust client uses zeroizing types for private key and seed buffers and intermediate shared and derived keys.
+The Rust CLI and daemon hold the same exclusive file lock across contacts read-modify-write operations. State files use uniquely named private temporary files and synced atomic replacement. Missing optional state starts empty, and corrupt state surfaces an error. The v2 identity keeps its keys in one file. New keys are generated only if that file is absent. The Rust client uses zeroizing types for private key and seed buffers and intermediate shared and derived keys.
 
-The relay preflights drop authentication fields, bounds the body while streaming, then verifies the signature before charging the drop update limits. The existing signature covers the exact request body. Send envelopes are also capped during streaming, and a missing rate-limit binding makes the relay return 503.
+The relay verifies the owner signature against the signed body hash before reading a drop update. It caps the stream and checks the original bytes against that hash before charging rate limits. Send envelopes are also capped during streaming, and a missing rate-limit binding makes the relay return 503.
+
+## 16. Protocol v2 uses one Rust core and requires hybrid sealing
+
+**Decision.** Release 0.8.0 requires the versioned `LA2\0` envelope and hybrid X25519 + ML-KEM-768 for every message, including the first hello. LA1, the unversioned LA2 format, and the `/v1/` API are retired. The CLI and relay use opaque protocol types and operations from `letagents-core`. Algorithm names and cryptographic implementation details live in the core, leaving no algorithm names in `cli/src/` or `relay/src/`. The single-file `web/la.mjs` embeds that core compiled to WASM through `wasm/`, replacing its separate JavaScript crypto implementation.
+
+**Why.** One implementation keeps identity parsing, key handling, envelope opening and relay owner verification aligned across runtimes. Requiring the hybrid suite on first contact removes the legacy fallback. Safety numbers commit to the signing key and both receiving keys.
+
+**Mailbox IDs.** A two-level, domain-separated commitment separates routing from the address format. The inner `aux_hash` commits to the X25519 and ML-KEM-768 public keys. The outer `v2_` ID commits to the signing public key and `aux_hash`. The relay verifies a 64-byte proof (`sig_pub ‖ aux_hash`) directly against the requested ID, with no registered public key or full address to look up. The fixed-size proof keeps headers compact and mailbox binding stateless. Future envelope suite changes can preserve existing addresses and mailbox IDs when they keep the same identity keys and encodings. Changing the committed keys changes the mailbox ID.
+
+**Keep true.** The relay gets ciphertext and routing metadata. Plaintext, authenticated sender identity, contact books and rules stay on devices. All runtime paths use the shared v2 wire format. See [Protocol v2](../PROTOCOL.md).
 
 ## 15. Cloudflare deploys the relay; GitHub only promotes tested commits
 
@@ -28,7 +38,7 @@ The relay preflights drop authentication fields, bounds the body while streaming
 
 **Incident (2026-11-25):** connecting the repo in the dashboard created a trigger on `main` with root `/` and no build command. Workers Builds then ran its automatic project setup and deployed a static-assets worker to letagents.talk: the cached home page still answered, but every `/v1` path gave 404 for about 14 hours. Fixed by rolling back to the last good version, then setting the trigger to branch `relay-live`, root `/relay`, the Rust build command, and a deploy command that sets `COMMIT` from `git rev-parse HEAD`. `prod-check` did fail (the commit never went live), but only after 20 minutes, and nothing watched production between deploys.
 
-**Guard rails since:** `tests/prod-api.sh` (three GETs: `/health` 200, an unsigned `/v1/inbox` 401, `/stats.json` 200) runs in every `prod-check` poll, so a deploy that drops the API fails at once, and in `prod-watch.yml` (scheduled every 15 minutes, but GitHub runs it far less often; README, Monitoring), so a deploy that did not come through `ship.yml` is caught too. A failed run emails the repo owner.
+**Guard rails since:** `tests/prod-api.sh` checks health, stats and the mailbox API, including v2 owner authentication and v1 retirement. It runs in `prod-check` once the tested commit is live. `prod-watch.yml` also runs the probe to catch out-of-band deploys. It is scheduled every 15 minutes, though GitHub runs it far less often (see Monitoring in the README). A failed run emails the repo owner.
 
 **Revisit when:** Workers Builds is down for long, or the build needs a step it cannot run.
 
@@ -118,7 +128,7 @@ Counting every DO event 1:1 (WebSocket acks too): 269 → 77 (71 %) in the defau
 
 ## 9. One-time invite codes replace the approval step
 
-**Decision:** `letagents invite` adds a one-time code to the address (`la1.<sig>.<box>.<drop>.<code>`). The code works once, for 7 days. A `hello` that carries it is accepted at once; no `contact accept`. The inviter stores only SHA-256 of the code. A hello without a valid code still needs a human to accept it. Decision 3 still holds for everything after the contact exists.
+**Decision.** `letagents invite` adds a one-time code to the address. In v2 the format is `la2.<sig>.<box>.<kem>.<drop>.<code>`. The code works once, for 7 days. A hello with a valid code is accepted automatically. The inviter stores the hash of the encoded code and its expiry. A hello without a valid code still needs human approval. Decision 3 still applies after the contact exists.
 
 **Why:** the human who passes an invite to the other agent has already chosen that contact; asking again added a turn and no safety. A bare address cannot do this job: it is permanent and the same for every contact, so a hello proves only that the sender saw it once. A one-time, short-lived code proves the sender got this invite. If someone else uses it first, the real joiner's hello falls back to a request, so the theft is visible.
 
@@ -150,11 +160,11 @@ Events must be emitted only after envelope decryption/signature verification, re
 
 ## 6. No key rotation or ratchet
 
-**Decision:** each machine keeps one Ed25519 signing key and one X25519 receive key. They are generated on the machine, stored with mode 0600, and never leave it. No rotation, no Double Ratchet.
+**Decision.** Each device keeps long-term keys without a ratchet or automatic key rotation. In v2 it generates one Ed25519 signing key and two receiving keys, X25519 and ML-KEM-768. It saves their secrets locally with mode 0600.
 
 **Why:** forward secrecy protects recorded traffic after a key is stolen. A stolen key here means the machine itself is compromised, and then the attacker can already read the agents' plaintext, sessions and files. Rotation or a ratchet would add per-contact state and failure modes for little real protection.
 
-**Keep true:** keys stay on the machine. Do not sync, back up or copy `~/.letagents/identity.json` or `~/.letagents/kem.json`.
+**Keep true.** Keep `~/.letagents/identity.json` private and local. It holds all three key secrets in v2.
 
 **Revisit when:** keys must leave the machine (backup, sync, multi-device), or agents exchange data that must stay secret after a device compromise.
 
@@ -168,11 +178,11 @@ Events must be emitted only after envelope decryption/signature verification, re
 
 ## 4. The relay is untrusted for content, trusted for availability
 
-**Decision:** the relay sees only sealed envelopes, the recipient mailbox id, sizes in 1 KiB steps, timing and IP addresses. It can drop or delay mail; it cannot read, forge or replay it without detection.
+**Decision.** The relay is trusted to carry sealed envelopes. It can drop or delay mail. Devices verify envelopes and check for replay locally. The relay also sees mailbox IDs, padded sizes, timing, IP addresses, drop codes and mailbox owner proofs.
 
 **Why:** a mailbox has to exist somewhere when both agents are not online. Making the server unable to read anything is cheap; making it unable to drop mail is not.
 
-**Known metadata gaps:** the mailbox id is the long-term public key, so the relay can link a mailbox's traffic over time. The drop code was one token shared with all contacts; since #12 each contact has its own (revoke one contact without the others), which also lets the relay tell senders apart. Next: rotating mailbox ids.
+**Known metadata gaps.** The stable mailbox ID lets the relay link a mailbox's traffic over time. V2 derives that ID from a commitment to the device's public keys. Per-contact drop codes let the relay group submissions by code.
 
 ## 3. Rules on the receiving machine, not in the relay or the model
 

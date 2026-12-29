@@ -1,11 +1,13 @@
 //! Talking to the relay over HTTPS (send, one-shot fetch, ack) and WSS (live inbox).
 
-use crate::crypto::{b64, now_ms, Identity, Peer};
 use anyhow::{bail, Context, Result};
-use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
 use futures_util::{SinkExt, StreamExt};
+use letagents_core::{
+    decode_base64url, encode_base64, now_ms, random_token, sign_relay_request, Identity, PeerKey,
+    RelayAuthHeaders,
+};
 use serde::Deserialize;
-use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
 
 use std::{path::Path, sync::Arc, time::Duration};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -18,13 +20,19 @@ fn add_pem(roots: &mut rustls::RootCertStore, path: &Path) -> Result<usize> {
     let mut reader = std::io::BufReader::new(std::fs::File::open(path)?);
     let mut count = 0;
     for cert in rustls_pemfile::certs(&mut reader) {
-        roots.add(cert?).with_context(|| format!("invalid CA in {}", path.display()))?;
+        roots
+            .add(cert?)
+            .with_context(|| format!("invalid CA in {}", path.display()))?;
         count += 1;
     }
     Ok(count)
 }
 
-fn add_extra_roots(roots: &mut rustls::RootCertStore, file: Option<&std::ffi::OsStr>, dir: Option<&std::ffi::OsStr>) -> Result<()> {
+fn add_extra_roots(
+    roots: &mut rustls::RootCertStore,
+    file: Option<&std::ffi::OsStr>,
+    dir: Option<&std::ffi::OsStr>,
+) -> Result<()> {
     if let Some(file) = file {
         // A named bundle that parses to zero certificates is a misconfiguration, not an empty
         // bundle: fail loudly instead of silently trusting nothing extra.
@@ -40,7 +48,8 @@ fn add_extra_roots(roots: &mut rustls::RootCertStore, file: Option<&std::ffi::Os
                 if path.is_file() {
                     // Directories may contain non-certificate files (zero certs: skip silently);
                     // a malformed certificate block still errors.
-                    let _ = add_pem(roots, &path).with_context(|| format!("loading {}", path.display()))?;
+                    let _ = add_pem(roots, &path)
+                        .with_context(|| format!("loading {}", path.display()))?;
                 }
             }
         }
@@ -56,17 +65,32 @@ pub(crate) fn tls_config() -> Result<rustls::ClientConfig> {
     for cert in native.certs {
         let _ = roots.add(cert);
     }
-    add_extra_roots(&mut roots, std::env::var_os("SSL_CERT_FILE").as_deref(), std::env::var_os("SSL_CERT_DIR").as_deref())?;
-    Ok(rustls::ClientConfig::builder().with_root_certificates(roots).with_no_client_auth())
+    add_extra_roots(
+        &mut roots,
+        std::env::var_os("SSL_CERT_FILE").as_deref(),
+        std::env::var_os("SSL_CERT_DIR").as_deref(),
+    )?;
+    Ok(rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth())
 }
 
 fn http_client() -> Result<reqwest::Client> {
     // Snapshot and validate before installing the infallible reqwest callback. Use the
     // exact WSS policy, including HTTP_PROXY fallback and both NO_PROXY spellings.
     let env: std::collections::HashMap<String, String> = [
-        "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy", "HTTP_PROXY", "http_proxy",
-        "NO_PROXY", "no_proxy",
-    ].into_iter().filter_map(|key| std::env::var(key).ok().map(|v| (key.to_owned(), v))).collect();
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "NO_PROXY",
+        "no_proxy",
+    ]
+    .into_iter()
+    .filter_map(|key| std::env::var(key).ok().map(|v| (key.to_owned(), v)))
+    .collect();
     for (key, value) in &env {
         if !key.eq_ignore_ascii_case("no_proxy") && !value.trim().is_empty() {
             parse_proxy(value)?;
@@ -75,43 +99,88 @@ fn http_client() -> Result<reqwest::Client> {
     let proxy = reqwest::Proxy::custom(move |url| {
         proxy_for(url, |key| env.get(key).cloned()).expect("proxy URLs already validated")
     });
-    Ok(reqwest::Client::builder().no_proxy().proxy(proxy).use_preconfigured_tls(tls_config()?)
-        .timeout(Duration::from_secs(30)).build()?)
+    Ok(reqwest::Client::builder()
+        .no_proxy()
+        .proxy(proxy)
+        .use_preconfigured_tls(tls_config()?)
+        .timeout(Duration::from_secs(30))
+        .build()?)
 }
 
 fn poll_interval(value: Option<&str>) -> Duration {
-    Duration::from_secs(value.and_then(|s| s.parse::<u64>().ok()).filter(|s| *s > 0).unwrap_or(10))
+    Duration::from_secs(
+        value
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|s| *s > 0)
+            .unwrap_or(10),
+    )
 }
 
 fn bypass_proxy(url: &reqwest::Url, no_proxy: &str) -> bool {
-    let host = url.host_str().unwrap_or("").trim_matches(['[', ']']).to_ascii_lowercase();
-    no_proxy.split(',').map(str::trim).filter(|s| !s.is_empty()).any(|entry| {
-        if entry == "*" { return true; }
-        let entry = entry.to_ascii_lowercase();
-        let (name, port) = if entry.starts_with('[') {
-            match entry.find(']') {
-                Some(end) => (&entry[1..end], entry[end + 1..].strip_prefix(':')),
-                None => (entry.as_str(), None),
+    let host = url
+        .host_str()
+        .unwrap_or("")
+        .trim_matches(['[', ']'])
+        .to_ascii_lowercase();
+    no_proxy
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .any(|entry| {
+            if entry == "*" {
+                return true;
             }
-        } else if entry.matches(':').count() == 1 {
-            let (name, port) = entry.rsplit_once(':').unwrap();
-            (name, Some(port))
-        } else { (entry.as_str(), None) };
-        if port.is_some_and(|p| p.parse::<u16>().ok() != url.port_or_known_default()) { return false; }
-        let name = name.trim_start_matches('.');
-        host == name || host.ends_with(&format!(".{name}"))
-    })
+            let entry = entry.to_ascii_lowercase();
+            let (name, port) = if entry.starts_with('[') {
+                match entry.find(']') {
+                    Some(end) => (&entry[1..end], entry[end + 1..].strip_prefix(':')),
+                    None => (entry.as_str(), None),
+                }
+            } else if entry.matches(':').count() == 1 {
+                let (name, port) = entry.rsplit_once(':').unwrap();
+                (name, Some(port))
+            } else {
+                (entry.as_str(), None)
+            };
+            if port.is_some_and(|p| p.parse::<u16>().ok() != url.port_or_known_default()) {
+                return false;
+            }
+            let name = name.trim_start_matches('.');
+            host == name || host.ends_with(&format!(".{name}"))
+        })
 }
 
 /// Injectable environment lookup keeps parsing tests isolated from process-global state.
-fn proxy_for(url: &reqwest::Url, env: impl Fn(&str) -> Option<String>) -> Result<Option<reqwest::Url>> {
-    if ["NO_PROXY", "no_proxy"].iter().filter_map(|key| env(key)).any(|v| bypass_proxy(url, &v)) {
+fn proxy_for(
+    url: &reqwest::Url,
+    env: impl Fn(&str) -> Option<String>,
+) -> Result<Option<reqwest::Url>> {
+    if ["NO_PROXY", "no_proxy"]
+        .iter()
+        .filter_map(|key| env(key))
+        .any(|v| bypass_proxy(url, &v))
+    {
         return Ok(None);
     }
     let keys: &[&str] = if matches!(url.scheme(), "wss" | "https") {
-        &["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy", "HTTP_PROXY", "http_proxy"]
-    } else { &["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"] };
-    let Some(value) = keys.iter().filter_map(|key| env(key)).find(|v| !v.trim().is_empty()) else { return Ok(None); };
+        &[
+            "HTTPS_PROXY",
+            "https_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+            "HTTP_PROXY",
+            "http_proxy",
+        ]
+    } else {
+        &["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"]
+    };
+    let Some(value) = keys
+        .iter()
+        .filter_map(|key| env(key))
+        .find(|v| !v.trim().is_empty())
+    else {
+        return Ok(None);
+    };
     Ok(Some(parse_proxy(&value)?))
 }
 
@@ -124,59 +193,142 @@ fn parse_proxy(value: &str) -> Result<reqwest::Url> {
 }
 
 async fn proxy_tunnel(proxy: &reqwest::Url, target: &reqwest::Url) -> Result<TcpStream> {
-    let proxy_host = proxy.host_str().context("proxy has no host")?.trim_matches(['[', ']']);
-    let mut stream = TcpStream::connect((proxy_host, proxy.port().unwrap_or(if proxy.scheme() == "http" { 80 } else { 1080 }))).await?;
-    let host = target.host_str().context("relay has no host")?.trim_matches(['[', ']']);
-    let port = target.port_or_known_default().context("relay has no port")?;
+    let proxy_host = proxy
+        .host_str()
+        .context("proxy has no host")?
+        .trim_matches(['[', ']']);
+    let mut stream = TcpStream::connect((
+        proxy_host,
+        proxy
+            .port()
+            .unwrap_or(if proxy.scheme() == "http" { 80 } else { 1080 }),
+    ))
+    .await?;
+    let host = target
+        .host_str()
+        .context("relay has no host")?
+        .trim_matches(['[', ']']);
+    let port = target
+        .port_or_known_default()
+        .context("relay has no port")?;
     if proxy.scheme() == "http" {
-        let authority = if host.contains(':') { format!("[{host}]:{port}") } else { format!("{host}:{port}") };
+        let authority = if host.contains(':') {
+            format!("[{host}]:{port}")
+        } else {
+            format!("{host}:{port}")
+        };
         let auth = if !proxy.username().is_empty() {
             let (user, pass) = proxy_credentials(proxy)?;
-            format!("Proxy-Authorization: Basic {}\r\n", base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}")))
-        } else { String::new() };
-        stream.write_all(format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n{auth}\r\n").as_bytes()).await?;
+            format!(
+                "Proxy-Authorization: Basic {}\r\n",
+                encode_base64(format!("{user}:{pass}"))
+            )
+        } else {
+            String::new()
+        };
+        stream
+            .write_all(
+                format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n{auth}\r\n")
+                    .as_bytes(),
+            )
+            .await?;
         // Read exactly through the header terminator; leave tunnel bytes untouched.
         let mut response = Vec::new();
         while !response.ends_with(b"\r\n\r\n") {
-            if response.len() >= 16384 { bail!("proxy CONNECT header too large"); }
+            if response.len() >= 16384 {
+                bail!("proxy CONNECT header too large");
+            }
             response.push(stream.read_u8().await?);
         }
-        let status = std::str::from_utf8(&response)?.lines().next().unwrap_or("").split_whitespace().nth(1).unwrap_or("");
-        if status != "200" { bail!("proxy CONNECT refused: {status}"); }
+        let status = std::str::from_utf8(&response)?
+            .lines()
+            .next()
+            .unwrap_or("")
+            .split_whitespace()
+            .nth(1)
+            .unwrap_or("");
+        if status != "200" {
+            bail!("proxy CONNECT refused: {status}");
+        }
     } else {
         let credentials = !proxy.username().is_empty();
-        stream.write_all(if credentials { &[5, 2, 0, 2] } else { &[5, 1, 0] }).await?;
+        stream
+            .write_all(if credentials {
+                &[5, 2, 0, 2]
+            } else {
+                &[5, 1, 0]
+            })
+            .await?;
         let mut choice = [0; 2];
         stream.read_exact(&mut choice).await?;
-        if choice[0] != 5 { bail!("invalid SOCKS version"); }
+        if choice[0] != 5 {
+            bail!("invalid SOCKS version");
+        }
         match choice[1] {
-            0 => {},
+            0 => {}
             2 if credentials => {
                 let (user, pass) = proxy_credentials(proxy)?;
-                if user.len() > 255 || pass.len() > 255 { bail!("SOCKS credentials too long"); }
+                if user.len() > 255 || pass.len() > 255 {
+                    bail!("SOCKS credentials too long");
+                }
                 let mut auth = vec![1, user.len() as u8];
-                auth.extend(user.as_bytes()); auth.push(pass.len() as u8); auth.extend(pass.as_bytes());
+                auth.extend(user.as_bytes());
+                auth.push(pass.len() as u8);
+                auth.extend(pass.as_bytes());
                 stream.write_all(&auth).await?;
                 stream.read_exact(&mut choice).await?;
-                if choice != [1, 0] { bail!("SOCKS authentication refused"); }
-            },
+                if choice != [1, 0] {
+                    bail!("SOCKS authentication refused");
+                }
+            }
             _ => bail!("SOCKS proxy has no supported authentication method"),
         }
         let mut request = vec![5, 1, 0];
-        let ip = if let Ok(ip) = host.parse::<std::net::IpAddr>() { Some(ip) }
-            else if proxy.scheme() == "socks5" { Some(tokio::net::lookup_host((host, port)).await?.next().context("relay DNS returned no addresses")?.ip()) }
-            else { None };
+        let ip = if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+            Some(ip)
+        } else if proxy.scheme() == "socks5" {
+            Some(
+                tokio::net::lookup_host((host, port))
+                    .await?
+                    .next()
+                    .context("relay DNS returned no addresses")?
+                    .ip(),
+            )
+        } else {
+            None
+        };
         match ip {
-            Some(std::net::IpAddr::V4(ip)) => { request.push(1); request.extend(ip.octets()); },
-            Some(std::net::IpAddr::V6(ip)) => { request.push(4); request.extend(ip.octets()); },
-            None => { if host.len() > 255 { bail!("SOCKS hostname too long"); } request.extend([3, host.len() as u8]); request.extend(host.as_bytes()); },
+            Some(std::net::IpAddr::V4(ip)) => {
+                request.push(1);
+                request.extend(ip.octets());
+            }
+            Some(std::net::IpAddr::V6(ip)) => {
+                request.push(4);
+                request.extend(ip.octets());
+            }
+            None => {
+                if host.len() > 255 {
+                    bail!("SOCKS hostname too long");
+                }
+                request.extend([3, host.len() as u8]);
+                request.extend(host.as_bytes());
+            }
         }
         request.extend(port.to_be_bytes());
         stream.write_all(&request).await?;
-        let mut reply = [0; 4]; stream.read_exact(&mut reply).await?;
-        if reply[0] != 5 || reply[1] != 0 || reply[2] != 0 { bail!("SOCKS CONNECT refused (code {})", reply[1]); }
-        let size = match reply[3] { 1 => 4, 4 => 16, 3 => stream.read_u8().await? as usize, _ => bail!("invalid SOCKS address type") };
-        let mut bound = vec![0; size + 2]; stream.read_exact(&mut bound).await?;
+        let mut reply = [0; 4];
+        stream.read_exact(&mut reply).await?;
+        if reply[0] != 5 || reply[1] != 0 || reply[2] != 0 {
+            bail!("SOCKS CONNECT refused (code {})", reply[1]);
+        }
+        let size = match reply[3] {
+            1 => 4,
+            4 => 16,
+            3 => stream.read_u8().await? as usize,
+            _ => bail!("invalid SOCKS address type"),
+        };
+        let mut bound = vec![0; size + 2];
+        stream.read_exact(&mut bound).await?;
     }
     Ok(stream)
 }
@@ -184,48 +336,78 @@ async fn proxy_tunnel(proxy: &reqwest::Url, target: &reqwest::Url) -> Result<Tcp
 fn proxy_credentials(proxy: &reqwest::Url) -> Result<(String, String)> {
     // URL form decoding provides percent decoding without treating a literal '+' as space.
     fn decode(s: &str) -> Result<String> {
-        Ok(reqwest::Url::parse(&format!("http://localhost/?v={}", s.replace('+', "%2B")))?
-            .query_pairs().next().context("invalid proxy credentials")?.1.into_owned())
+        Ok(
+            reqwest::Url::parse(&format!("http://localhost/?v={}", s.replace('+', "%2B")))?
+                .query_pairs()
+                .next()
+                .context("invalid proxy credentials")?
+                .1
+                .into_owned(),
+        )
     }
-    Ok((decode(proxy.username())?, decode(proxy.password().unwrap_or(""))?))
+    Ok((
+        decode(proxy.username())?,
+        decode(proxy.password().unwrap_or(""))?,
+    ))
 }
 
-async fn connect_ws(url: &str) -> Result<WebSocketStream<MaybeTlsStream<TcpStream>>> {
+async fn connect_ws(
+    url: &str,
+    auth: RelayAuthHeaders,
+) -> Result<WebSocketStream<MaybeTlsStream<TcpStream>>> {
     let target = reqwest::Url::parse(url)?;
     let proxy = proxy_for(&target, |key| std::env::var(key).ok())?;
+    let mut request = url.into_client_request()?;
+    for (name, value) in auth.into_pairs() {
+        request.headers_mut().insert(name, value.parse()?);
+    }
     let connector = Some(Connector::Rustls(Arc::new(tls_config()?)));
     let (ws, _) = if let Some(proxy) = proxy {
         let stream = proxy_tunnel(&proxy, &target).await?;
-        tokio_tungstenite::client_async_tls_with_config(url, stream, None, connector).await?
+        tokio_tungstenite::client_async_tls_with_config(request, stream, None, connector).await?
     } else {
-        tokio_tungstenite::connect_async_tls_with_config(url, None, false, connector).await?
+        tokio_tungstenite::connect_async_tls_with_config(request, None, false, connector).await?
     };
     Ok(ws)
 }
 
 pub fn relay_url() -> String {
-    std::env::var("LETAGENTS_RELAY").unwrap_or_else(|_| "https://letagents.talk".into())
+    std::env::var("LETAGENTS_RELAY")
+        .unwrap_or_else(|_| "https://letagents.talk".into())
+        .trim_end_matches('/')
+        .to_string()
+}
+
+fn relay_ws_url(path: &str) -> String {
+    format!("{}{path}", relay_url().replacen("http", "ws", 1))
 }
 
 /// The Host the relay sees. `wrangler dev` rewrites Host to the route, so tests can override it.
 fn auth_host() -> String {
     std::env::var("LETAGENTS_AUTH_HOST").unwrap_or_else(|_| {
-        reqwest::Url::parse(&relay_url()).ok().and_then(|u| u.host_str().map(|h| match u.port() {
-            Some(p) => format!("{h}:{p}"),
-            None => h.to_string(),
-        })).unwrap_or_default()
+        reqwest::Url::parse(&relay_url())
+            .ok()
+            .and_then(|u| {
+                u.host_str().map(|h| match u.port() {
+                    Some(p) => format!("{h}:{p}"),
+                    None => h.to_string(),
+                })
+            })
+            .unwrap_or_default()
     })
 }
 
 /// Drop a sealed envelope into `to`'s mailbox. Anonymous: only the drop secret is presented.
 /// Over a rate limit (429) it waits as `retry-after` asks (30 s without one, at most 30 s) and tries once more
 /// (PROTOCOL.md): the per-mailbox limit counts a minute.
-pub async fn deliver(to: &Peer, envelope: Vec<u8>) -> Result<()> {
-    let drop = to.drop.context("contact address has no drop secret; ask them for their full address")?;
+pub async fn deliver(to: &PeerKey, envelope: Vec<u8>) -> Result<()> {
+    let drop = to
+        .drop_code()
+        .context("contact address has no drop secret; ask them for their full address")?;
     for attempt in 0..2 {
         let r = http_client()?
-            .post(format!("{}/v1/send/{}", relay_url(), to.id()))
-            .header("x-la-drop", b64(&drop))
+            .post(format!("{}/v2/send/{}", relay_url(), to.mailbox_id()))
+            .header("x-la-drop", &drop)
             .header("content-type", "application/octet-stream")
             .body(envelope.clone())
             .send()
@@ -235,11 +417,20 @@ pub async fn deliver(to: &Peer, envelope: Vec<u8>) -> Result<()> {
             return Ok(());
         }
         if status == 429 && attempt == 0 {
-            let wait = r.headers().get("retry-after").and_then(|v| v.to_str().ok()?.parse::<u64>().ok()).unwrap_or(30).min(30);
+            let wait = r
+                .headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok()?.parse::<u64>().ok())
+                .unwrap_or(30)
+                .min(30);
             tokio::time::sleep(Duration::from_secs(wait)).await;
             continue;
         }
-        bail!("relay refused: {} {}", r.status(), r.text().await.unwrap_or_default());
+        bail!(
+            "relay refused: {} {}",
+            r.status(),
+            r.text().await.unwrap_or_default()
+        );
     }
     bail!("relay refused: 429 Too Many Requests")
 }
@@ -248,10 +439,8 @@ pub async fn deliver(to: &Peer, envelope: Vec<u8>) -> Result<()> {
 /// A refused `ts` (another process updated at the same moment) or a 429 is retried.
 pub async fn set_drops(me: &Identity, body: &str) -> Result<()> {
     for attempt in 0..3 {
-        let ts = now_ms().to_string();
-        let sig = me.sign(format!("letagents-drops-v1\n{}\n{}\n{ts}\n{body}", auth_host(), me.id()).as_bytes());
-        let r = http_client()?
-            .post(format!("{}/v1/drops/{}?ts={ts}&sig={sig}", relay_url(), me.id()))
+        let path = format!("/v2/drops/{}", me.mailbox_id());
+        let r = signed_http(me, reqwest::Method::POST, &path, body.as_bytes())?
             .header("content-type", "application/json")
             .body(body.to_string())
             .send()
@@ -262,7 +451,12 @@ pub async fn set_drops(me: &Identity, body: &str) -> Result<()> {
         }
         let text = r.text().await.unwrap_or_default();
         if attempt < 2 && (status == 429 || text.contains("replayed")) {
-            tokio::time::sleep(Duration::from_millis(if status == 429 { 10_000 } else { 50 })).await;
+            tokio::time::sleep(Duration::from_millis(if status == 429 {
+                10_000
+            } else {
+                50
+            }))
+            .await;
             continue;
         }
         bail!("relay refused drop codes: {status} {text}");
@@ -270,12 +464,41 @@ pub async fn set_drops(me: &Identity, body: &str) -> Result<()> {
     bail!("relay refused drop codes")
 }
 
-fn inbox_query(me: &Identity) -> String {
-    let ts = now_ms().to_string();
-    // The shared code is read fresh: a removal may have replaced it since this process started.
-    let dh = crate::store::identity().ok().filter(|i| i.id() == me.id()).unwrap_or_else(|| me.clone()).drop_hash();
-    let sig = me.sign(format!("letagents-inbox-v1\n{}\n{}\n{ts}\n{dh}", auth_host(), me.id()).as_bytes());
-    format!("ts={ts}&drop_hash={dh}&sig={sig}")
+fn owner_auth(me: &Identity, method: &str, path: &str, body: &[u8]) -> RelayAuthHeaders {
+    sign_relay_request(
+        me,
+        method,
+        &auth_host(),
+        path,
+        now_ms(),
+        &random_token::<16>(),
+        body,
+    )
+}
+
+fn signed_http(
+    me: &Identity,
+    method: reqwest::Method,
+    path: &str,
+    body: &[u8],
+) -> Result<reqwest::RequestBuilder> {
+    let auth = owner_auth(me, method.as_str(), path, body);
+    let mut request = http_client()?.request(method, format!("{}{path}", relay_url()));
+    for (name, value) in auth.into_pairs() {
+        request = request.header(name, value);
+    }
+    Ok(request)
+}
+
+fn inbox_path(me: &Identity) -> Result<String> {
+    let id = me.mailbox_id();
+    // A removal may have replaced the shared code since this process started.
+    let current = crate::store::identity()?;
+    anyhow::ensure!(
+        current.mailbox_id() == id,
+        "identity changed while receiving mail"
+    );
+    Ok(format!("/v2/inbox/{id}?drop_hash={}", current.drop_hash()))
 }
 
 #[derive(Deserialize)]
@@ -286,7 +509,7 @@ pub struct Stored {
 
 impl Stored {
     pub fn bytes(&self) -> Result<Vec<u8>> {
-        Ok(B64.decode(&self.ct)?)
+        decode_base64url(&self.ct)
     }
 }
 
@@ -302,9 +525,15 @@ pub async fn fetch_counted(me: &Identity) -> Result<(Vec<Stored>, Option<i64>)> 
         msgs: Vec<Stored>,
         drops: Option<i64>,
     }
-    let r = http_client()?.get(format!("{}/v1/inbox/{}?{}", relay_url(), me.id(), inbox_query(me))).send().await?;
+    let r = signed_http(me, reqwest::Method::GET, &inbox_path(me)?, b"")?
+        .send()
+        .await?;
     if !r.status().is_success() {
-        bail!("relay refused: {} {}", r.status(), r.text().await.unwrap_or_default());
+        bail!(
+            "relay refused: {} {}",
+            r.status(),
+            r.text().await.unwrap_or_default()
+        );
     }
     let r = serde_json::from_slice::<R>(&r.bytes().await?)?;
     Ok((r.msgs, r.drops))
@@ -333,11 +562,13 @@ pub async fn ack(me: &Identity, seqs: &[i64]) -> Result<()> {
     if seqs.is_empty() {
         return Ok(());
     }
-    let ts = now_ms().to_string();
-    let list = seqs.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
-    let sig = me.sign(format!("letagents-ack-v1\n{}\n{}\n{ts}\n{list}", auth_host(), me.id()).as_bytes());
-    let r = http_client()?
-        .post(format!("{}/v1/ack/{}?ts={ts}&seqs={list}&sig={sig}", relay_url(), me.id()))
+    let list = seqs
+        .iter()
+        .map(i64::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    let path = format!("/v2/ack/{}?seqs={list}", me.mailbox_id());
+    let r = signed_http(me, reqwest::Method::POST, &path, b"")?
         .send()
         .await?;
     if !r.status().is_success() {
@@ -395,8 +626,17 @@ where
             continue;
         }
         let started = tokio::time::Instant::now();
-        let url = format!("{}/v1/inbox/{}?{}", relay_url().replacen("http", "ws", 1), me.id(), inbox_query(me));
-        match tokio::time::timeout(Duration::from_secs(30), connect_ws(&url)).await {
+        let path = match inbox_path(me) {
+            Ok(path) => path,
+            Err(error) => {
+                eprintln!("inbox: {error:#}");
+                tokio::time::sleep(poll).await;
+                continue;
+            }
+        };
+        let url = relay_ws_url(&path);
+        let auth = owner_auth(me, "GET", &path, b"");
+        match tokio::time::timeout(Duration::from_secs(30), connect_ws(&url, auth)).await {
             Ok(Ok(ws)) => {
                 eprintln!("inbox: connected (wss)");
                 let (mut tx, mut rx) = ws.split();
@@ -418,7 +658,7 @@ where
                                 }
                                 ("msg", Some(seq), Some(ct)) => {
                                     // Reconnect on a local failure so the relay will resend this sequence.
-                                    if !accept_envelope(B64.decode(ct), &mut on_msg).await
+                                    if !accept_envelope(decode_base64url(&ct), &mut on_msg).await
                                         || tx.send(Message::text(format!(r#"{{"t":"ack","seq":{seq}}}"#))).await.is_err()
                                     {
                                         break;
@@ -433,13 +673,21 @@ where
                 reached = false;
                 // A connection that lived a while reconnects at once (stored mail comes on connect);
                 // one that dropped quickly waits, so a flapping link cannot hammer the relay.
-                tokio::time::sleep(if started.elapsed() > Duration::from_secs(60) { Duration::from_secs(1) } else { poll }).await;
+                tokio::time::sleep(if started.elapsed() > Duration::from_secs(60) {
+                    Duration::from_secs(1)
+                } else {
+                    poll
+                })
+                .await;
                 continue;
             }
             Ok(Err(e)) => eprintln!("inbox: wss connect failed: {e}"),
             Err(_) => eprintln!("inbox: wss connect timed out"),
         }
-        eprintln!("inbox: polling via https (wss again in {} s)", WSS_RETRY.as_secs());
+        eprintln!(
+            "inbox: polling via https (wss again in {} s)",
+            WSS_RETRY.as_secs()
+        );
         wss_at = tokio::time::Instant::now() + WSS_RETRY;
         wait = poll;
         polled(poll_once(me, &mut on_msg).await, &mut reached);
@@ -447,10 +695,7 @@ where
     }
 }
 
-async fn accept_envelope<F, Fut>(
-    decoded: std::result::Result<Vec<u8>, base64::DecodeError>,
-    on_msg: &mut F,
-) -> bool
+async fn accept_envelope<F, Fut>(decoded: Result<Vec<u8>>, on_msg: &mut F) -> bool
 where
     F: FnMut(Vec<u8>) -> Fut,
     Fut: std::future::Future<Output = Result<()>>,
@@ -477,7 +722,7 @@ where
 {
     let mut seqs = Vec::new();
     for message in messages {
-        if !accept_envelope(B64.decode(&message.ct), on_msg).await {
+        if !accept_envelope(decode_base64url(&message.ct), on_msg).await {
             // As on WSS, retry the failed envelope before accepting later mail.
             break;
         }
@@ -518,7 +763,7 @@ mod tests {
         assert!(!accept_envelope(Ok(vec![1]), &mut fail).await);
         assert!(accept_envelope(Ok(vec![1]), &mut |_| async { Ok(()) }).await);
         assert!(
-            accept_envelope(B64.decode("!"), &mut |_| async {
+            accept_envelope(decode_base64url("!"), &mut |_| async {
                 panic!("malformed relay data cannot be delivered")
             })
             .await
@@ -527,7 +772,12 @@ mod tests {
 
     #[tokio::test]
     async fn polling_acks_only_the_prefix_before_a_failed_save() {
-        let mail = (1..=3).map(|seq| Stored { seq, ct: B64.encode([seq as u8]) }).collect();
+        let mail = (1..=3)
+            .map(|seq| Stored {
+                seq,
+                ct: letagents_core::encode_base64url([seq as u8]),
+            })
+            .collect();
         let mut accept = |bytes: Vec<u8>| async move {
             match bytes[0] {
                 1 => Ok(()),
@@ -548,25 +798,65 @@ mod tests {
     }
 
     fn env_map<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
-        move |key| pairs.iter().find(|(k, _)| *k == key).map(|(_, v)| v.to_string())
+        move |key| {
+            pairs
+                .iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, v)| v.to_string())
+        }
+    }
+
+    #[test]
+    fn trailing_slashes_are_removed_from_http_and_websocket_relay_urls() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let old = std::env::var_os("LETAGENTS_RELAY");
+        std::env::set_var("LETAGENTS_RELAY", "https://letagents.talk/");
+        let me = Identity::generate("test");
+        let path = "/v2/inbox/test?drop_hash=example";
+        let http = signed_http(&me, reqwest::Method::GET, path, b"");
+        let ws = relay_ws_url(path);
+        match old {
+            Some(value) => std::env::set_var("LETAGENTS_RELAY", value),
+            None => std::env::remove_var("LETAGENTS_RELAY"),
+        }
+        let request = http.unwrap().build().unwrap();
+        assert_eq!(
+            request.url().as_str(),
+            format!("https://letagents.talk{path}")
+        );
+        assert_eq!(ws, format!("wss://letagents.talk{path}"));
     }
 
     #[test]
     fn proxy_for_prefers_https_proxy_for_wss() {
-        let u = url("wss://letagents.talk/v1/inbox/x");
-        let p = proxy_for(&u, env_map(&[("HTTPS_PROXY", "http://proxy:8080"), ("ALL_PROXY", "socks5://other:1080")])).unwrap().unwrap();
+        let u = url("wss://letagents.talk/v2/inbox/x");
+        let p = proxy_for(
+            &u,
+            env_map(&[
+                ("HTTPS_PROXY", "http://proxy:8080"),
+                ("ALL_PROXY", "socks5://other:1080"),
+            ]),
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(p.as_str(), "http://proxy:8080/");
         // Lower-case keys work too.
-        let p = proxy_for(&u, env_map(&[("https_proxy", "http://proxy:8080")])).unwrap().unwrap();
+        let p = proxy_for(&u, env_map(&[("https_proxy", "http://proxy:8080")]))
+            .unwrap()
+            .unwrap();
         assert_eq!(p.as_str(), "http://proxy:8080/");
     }
 
     #[test]
     fn proxy_for_falls_back_to_all_proxy_and_accepts_socks() {
-        let u = url("wss://letagents.talk/v1/inbox/x");
-        let p = proxy_for(&u, env_map(&[("ALL_PROXY", "socks5h://127.0.0.1:11080")])).unwrap().unwrap();
+        let u = url("wss://letagents.talk/v2/inbox/x");
+        let p = proxy_for(&u, env_map(&[("ALL_PROXY", "socks5h://127.0.0.1:11080")]))
+            .unwrap()
+            .unwrap();
         assert_eq!(p.scheme(), "socks5h");
-        let p = proxy_for(&u, env_map(&[("all_proxy", "socks5://127.0.0.1:1080")])).unwrap().unwrap();
+        let p = proxy_for(&u, env_map(&[("all_proxy", "socks5://127.0.0.1:1080")]))
+            .unwrap()
+            .unwrap();
         assert_eq!(p.scheme(), "socks5");
         // No proxy env at all: direct.
         assert!(proxy_for(&u, env_map(&[])).unwrap().is_none());
@@ -574,17 +864,25 @@ mod tests {
 
     #[test]
     fn proxy_for_rejects_unsupported_schemes() {
-        let u = url("wss://letagents.talk/v1/inbox/x");
+        let u = url("wss://letagents.talk/v2/inbox/x");
         assert!(proxy_for(&u, env_map(&[("HTTPS_PROXY", "ftp://proxy:21")])).is_err());
         assert!(proxy_for(&u, env_map(&[("HTTPS_PROXY", "not a url")])).is_err());
     }
 
     #[test]
     fn https_and_wss_share_proxy_policy() {
-        for key in ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy", "HTTP_PROXY", "http_proxy"] {
+        for key in [
+            "HTTPS_PROXY",
+            "https_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+            "HTTP_PROXY",
+            "http_proxy",
+        ] {
             for bypass in ["", "letagents.talk", "other.example"] {
                 let pairs = [(key, "http://proxy:8080"), ("NO_PROXY", bypass)];
-                let https = proxy_for(&url("https://letagents.talk/inbox"), env_map(&pairs)).unwrap();
+                let https =
+                    proxy_for(&url("https://letagents.talk/inbox"), env_map(&pairs)).unwrap();
                 let wss = proxy_for(&url("wss://letagents.talk/inbox"), env_map(&pairs)).unwrap();
                 assert_eq!(https, wss, "{key}, NO_PROXY={bypass}");
                 assert_eq!(https.is_none(), bypass == "letagents.talk");
@@ -606,28 +904,67 @@ mod tests {
                 assert!(request.len() < 16384);
             }
             assert!(request.starts_with(b"CONNECT relay.invalid:443 HTTP/1.1\r\n"));
-            stream.write_all(b"HTTP/1.1 200 Connection established\r\n\r\ntunnel").await.unwrap();
+            stream
+                .write_all(b"HTTP/1.1 200 Connection established\r\n\r\ntunnel")
+                .await
+                .unwrap();
         });
         tokio::time::timeout(Duration::from_secs(3), async {
-            let mut stream = proxy_tunnel(&proxy, &url("wss://relay.invalid/inbox")).await.unwrap();
+            let mut stream = proxy_tunnel(&proxy, &url("wss://relay.invalid/inbox"))
+                .await
+                .unwrap();
             let mut bytes = [0; 6];
             stream.read_exact(&mut bytes).await.unwrap();
             assert_eq!(&bytes, b"tunnel");
             server.await.unwrap();
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
     }
 
     #[test]
     fn no_proxy_bypasses_localhost_and_matching_hosts() {
-        let u = url("wss://letagents.talk/v1/inbox/x");
+        let u = url("wss://letagents.talk/v2/inbox/x");
         // localhost is bypassed even with a proxy set.
-        let local = url("ws://localhost:8787/v1/inbox/x");
-        assert!(proxy_for(&local, env_map(&[("ALL_PROXY", "http://proxy:8080"), ("NO_PROXY", "localhost,127.0.0.1")])).unwrap().is_none());
-        assert!(proxy_for(&local, env_map(&[("ALL_PROXY", "http://proxy:8080"), ("no_proxy", "localhost")])).unwrap().is_none());
+        let local = url("ws://localhost:8787/v2/inbox/x");
+        assert!(proxy_for(
+            &local,
+            env_map(&[
+                ("ALL_PROXY", "http://proxy:8080"),
+                ("NO_PROXY", "localhost,127.0.0.1")
+            ])
+        )
+        .unwrap()
+        .is_none());
+        assert!(proxy_for(
+            &local,
+            env_map(&[
+                ("ALL_PROXY", "http://proxy:8080"),
+                ("no_proxy", "localhost")
+            ])
+        )
+        .unwrap()
+        .is_none());
         // A matching NO_PROXY entry bypasses the relay host too.
-        assert!(proxy_for(&u, env_map(&[("HTTPS_PROXY", "http://proxy:8080"), ("NO_PROXY", "letagents.talk")])).unwrap().is_none());
+        assert!(proxy_for(
+            &u,
+            env_map(&[
+                ("HTTPS_PROXY", "http://proxy:8080"),
+                ("NO_PROXY", "letagents.talk")
+            ])
+        )
+        .unwrap()
+        .is_none());
         // A non-matching entry does not bypass.
-        assert!(proxy_for(&u, env_map(&[("HTTPS_PROXY", "http://proxy:8080"), ("NO_PROXY", "example.com")])).unwrap().is_some());
+        assert!(proxy_for(
+            &u,
+            env_map(&[
+                ("HTTPS_PROXY", "http://proxy:8080"),
+                ("NO_PROXY", "example.com")
+            ])
+        )
+        .unwrap()
+        .is_some());
     }
 
     #[test]
@@ -638,7 +975,10 @@ mod tests {
         assert!(bypass_proxy(&u, "example.com, other.org"));
         // A subdomain entry matches that subdomain, not its parent.
         assert!(!bypass_proxy(&u, "sub.example.com"));
-        assert!(bypass_proxy(&url("https://sub.example.com/x"), "sub.example.com"));
+        assert!(bypass_proxy(
+            &url("https://sub.example.com/x"),
+            "sub.example.com"
+        ));
         assert!(!bypass_proxy(&u, "badexample.com"));
         assert!(!bypass_proxy(&u, "example.org"));
         assert!(bypass_proxy(&u, "*"));
@@ -657,7 +997,10 @@ mod tests {
         }
         assert_eq!(next_poll(w, base, true), base);
         // A base above the cap is kept.
-        assert_eq!(next_poll(Duration::from_secs(300), Duration::from_secs(300), false), Duration::from_secs(300));
+        assert_eq!(
+            next_poll(Duration::from_secs(300), Duration::from_secs(300), false),
+            Duration::from_secs(300)
+        );
     }
 
     #[test]
@@ -698,8 +1041,16 @@ mod tests {
             None => std::env::remove_var("SSL_CERT_DIR"),
         }
         let _ = std::fs::remove_dir_all(&dir);
-        assert!(from_file.is_ok(), "tls_config with SSL_CERT_FILE: {:?}", from_file.err());
-        assert!(from_dir.is_ok(), "tls_config with SSL_CERT_DIR: {:?}", from_dir.err());
+        assert!(
+            from_file.is_ok(),
+            "tls_config with SSL_CERT_FILE: {:?}",
+            from_file.err()
+        );
+        assert!(
+            from_dir.is_ok(),
+            "tls_config with SSL_CERT_DIR: {:?}",
+            from_dir.err()
+        );
     }
 
     #[test]

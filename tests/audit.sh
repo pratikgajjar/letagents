@@ -15,13 +15,18 @@ check_failure() {
     return 1
   fi
 
-  if ! grep -Fq "$diagnostic" "$log" ||
-    ! grep -Fxq 'Yank check incomplete for cli/Cargo.lock.' "$log" ||
-    ! grep -Fxq 'Yank check incomplete for relay/Cargo.lock.' "$log"; then
+  if ! grep -Fq "$diagnostic" "$log"; then
     cat "$log"
-    echo "Expected an incomplete yank check for both lockfiles." >&2
+    echo "Expected an incomplete yank check." >&2
     return 1
   fi
+  for crate in cli core relay wasm; do
+    if ! grep -Fxq "Yank check incomplete for $crate/Cargo.lock." "$log"; then
+      cat "$log"
+      echo "Expected an incomplete yank check for $crate/Cargo.lock." >&2
+      return 1
+    fi
+  done
 }
 
 # A directory in place of the Cargo package lock prevents the index from opening.

@@ -37,23 +37,46 @@ pub fn session_name() -> Option<String> {
     if let Some(n) = std::env::var("LETAGENTS_AS").ok().filter(|n| !n.is_empty()) {
         return Some(n);
     }
-    if std::env::var("CLAUDE_CODE_SESSION_ID").is_ok() || std::env::var("CODEX_THREAD_ID").is_ok() || std::env::var("CODEX_SESSION_ID").is_ok() {
+    if std::env::var("CLAUDE_CODE_SESSION_ID").is_ok()
+        || std::env::var("CODEX_THREAD_ID").is_ok()
+        || std::env::var("CODEX_SESSION_ID").is_ok()
+    {
         return Some(auto_name("cli").0);
     }
-    std::env::var("PI_INTERCOM_SESSION_ID").ok().filter(|n| !n.is_empty())
+    std::env::var("PI_INTERCOM_SESSION_ID")
+        .ok()
+        .filter(|n| !n.is_empty())
 }
 
 /// A stable, readable name for this agent from its harness session.
 fn auto_name(client: &str) -> (String, String) {
-    let tail = |id: String| id.replace('-', "").chars().rev().take(8).collect::<Vec<_>>().into_iter().rev().collect::<String>();
+    let tail = |id: String| {
+        id.replace('-', "")
+            .chars()
+            .rev()
+            .take(8)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect::<String>()
+    };
     if let Ok(id) = std::env::var("CLAUDE_CODE_SESSION_ID") {
         return (format!("claude-{}", tail(id)), "claude-code".into());
     }
-    if let Ok(id) = std::env::var("CODEX_THREAD_ID").or_else(|_| std::env::var("CODEX_SESSION_ID")) {
+    if let Ok(id) = std::env::var("CODEX_THREAD_ID").or_else(|_| std::env::var("CODEX_SESSION_ID"))
+    {
         return (crate::codex::name_for(&id), "codex".into());
     }
-    let harness: String = client.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect::<String>().to_lowercase();
-    let harness = if harness.is_empty() { "mcp".to_string() } else { harness };
+    let harness: String = client
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+        .collect::<String>()
+        .to_lowercase();
+    let harness = if harness.is_empty() {
+        "mcp".to_string()
+    } else {
+        harness
+    };
     let short = harness.split('-').next().unwrap_or("mcp").to_string();
     // No session id from the harness: use our own pid, which is unique per MCP server process.
     // (Codex renames us to codex-<thread> at the first tool call.)
@@ -90,12 +113,22 @@ fn tools() -> Value {
 async fn call_tool(me: &str, harness: &str, name: &str, a: &Value) -> Result<Value> {
     let st = |k: &str| a[k].as_str().unwrap_or_default().to_string();
     let req = match name {
-        "letagents_list" => json!({ "op": "list", "as": me, "harness": harness, "contact": a.get("machine") }),
-        "letagents_send" => json!({ "op": "send", "as": me, "harness": harness, "to": st("to"), "text": st("text") }),
-        "letagents_ask" => json!({ "op": "ask", "as": me, "harness": harness, "to": st("to"), "text": st("text"),
-                                   "timeout_ms": a["timeout_s"].as_u64().unwrap_or(50) * 1000 }),
-        "letagents_inbox" => json!({ "op": "inbox", "as": me, "harness": harness, "wait_ms": a["wait_s"].as_u64().unwrap_or(0) * 1000 }),
-        "letagents_reply" => json!({ "op": "reply", "as": me, "harness": harness, "msg": st("id"), "text": st("text") }),
+        "letagents_list" => {
+            json!({ "op": "list", "as": me, "harness": harness, "contact": a.get("machine") })
+        }
+        "letagents_send" => {
+            json!({ "op": "send", "as": me, "harness": harness, "to": st("to"), "text": st("text") })
+        }
+        "letagents_ask" => {
+            json!({ "op": "ask", "as": me, "harness": harness, "to": st("to"), "text": st("text"),
+                                   "timeout_ms": a["timeout_s"].as_u64().unwrap_or(50) * 1000 })
+        }
+        "letagents_inbox" => {
+            json!({ "op": "inbox", "as": me, "harness": harness, "wait_ms": a["wait_s"].as_u64().unwrap_or(0) * 1000 })
+        }
+        "letagents_reply" => {
+            json!({ "op": "reply", "as": me, "harness": harness, "msg": st("id"), "text": st("text") })
+        }
         _ => anyhow::bail!("unknown tool {name}"),
     };
     let mut v = call(req).await?;
@@ -115,13 +148,16 @@ struct Who {
 }
 
 async fn hello(w: &Who) {
-    let _ = call(json!({ "op": "hello", "as": w.name, "harness": w.harness, "thread": w.thread })).await;
+    let _ = call(json!({ "op": "hello", "as": w.name, "harness": w.harness, "thread": w.thread }))
+        .await;
 }
 
 /// The text as a Claude Code cross-session message from `letagents` (the text's header names the sender).
 /// The body cannot close the tag.
 fn claude_content(text: &str) -> String {
-    let body = text.replace("<cross-session-message", "‹cross-session-message").replace("</cross-session-message", "‹/cross-session-message");
+    let body = text
+        .replace("<cross-session-message", "‹cross-session-message")
+        .replace("</cross-session-message", "‹/cross-session-message");
     format!("<cross-session-message from-name=\"letagents\">\n{body}\n</cross-session-message>")
 }
 
@@ -155,14 +191,28 @@ async fn claude_watch(who: Arc<Mutex<Who>>, sock: String, token: Option<String>)
     loop {
         let w = who.lock().unwrap().clone();
         if let Ok(mut s) = UnixStream::connect(socket_path()).await {
-            let ok = s.write_all(&frame(&json!({ "op": "watch", "as": w.name, "harness": w.harness }))).await.is_ok()
-                && read_frame(&mut s).await.is_ok_and(|v| v["ok"] == json!(true));
-            while ok {
-                let Ok(v) = read_frame(&mut s).await else { break };
-                let p = &v["push"];
-                let posted = claude_post(&sock, token.as_deref(), p["text"].as_str().unwrap_or_default()).await.is_ok();
-                if s.write_all(&frame(&json!({ "ok": posted }))).await.is_err() {
-                    break;
+            let ok = s
+                .write_all(&frame(
+                    &json!({ "op": "watch", "as": w.name, "harness": w.harness }),
+                ))
+                .await
+                .is_ok()
+                && read_frame(&mut s)
+                    .await
+                    .is_ok_and(|v| v["ok"] == json!(true));
+            if ok {
+                while let Ok(v) = read_frame(&mut s).await {
+                    let p = &v["push"];
+                    let posted = claude_post(
+                        &sock,
+                        token.as_deref(),
+                        p["text"].as_str().unwrap_or_default(),
+                    )
+                    .await
+                    .is_ok();
+                    if s.write_all(&frame(&json!({ "ok": posted }))).await.is_err() {
+                        break;
+                    }
                 }
             }
         }
@@ -177,16 +227,25 @@ pub async fn run(fixed: Option<String>) -> Result<()> {
     let writer = tokio::spawn(async move {
         let mut out = tokio::io::stdout();
         while let Some(line) = out_rx.recv().await {
-            if out.write_all(format!("{line}\n").as_bytes()).await.is_err() || out.flush().await.is_err() {
+            if out.write_all(format!("{line}\n").as_bytes()).await.is_err()
+                || out.flush().await.is_err()
+            {
                 break;
             }
         }
     });
     let (name, harness) = auto_name("mcp");
-    let who = Arc::new(Mutex::new(Who { name: fixed.clone().unwrap_or(name), harness, thread: None }));
+    let who = Arc::new(Mutex::new(Who {
+        name: fixed.clone().unwrap_or(name),
+        harness,
+        thread: None,
+    }));
     let events = {
         let w = who.clone();
-        crate::events::Events::new(Arc::new(move || w.lock().unwrap().name.clone()), out_tx.clone())
+        crate::events::Events::new(
+            Arc::new(move || w.lock().unwrap().name.clone()),
+            out_tx.clone(),
+        )
     };
     let debug_log = std::env::var("LETAGENTS_MCP_LOG").ok();
     let mut tasks: Vec<tokio::task::JoinHandle<()>> = vec![];
@@ -194,20 +253,31 @@ pub async fn run(fixed: Option<String>) -> Result<()> {
     while let Some(line) = lines.next_line().await? {
         if let Some(p) = &debug_log {
             use std::io::Write;
-            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(p)
+            {
                 let _ = writeln!(f, "{line}");
             }
         }
-        let Ok(msg) = serde_json::from_str::<Value>(&line) else { continue };
+        let Ok(msg) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
         let params = msg.get("params").cloned().unwrap_or(json!({}));
         // Who the client is: initialize's clientInfo, or the per-request _meta of the 2026-07-28 lifecycle.
-        if let Some(c) = params["clientInfo"]["name"].as_str().or(params["_meta"]["io.modelcontextprotocol/clientInfo"]["name"].as_str()) {
+        if let Some(c) = params["clientInfo"]["name"]
+            .as_str()
+            .or(params["_meta"]["io.modelcontextprotocol/clientInfo"]["name"].as_str())
+        {
             events.set_client(c);
         }
         if msg["method"] == json!("notifications/cancelled") {
             events.cancel(&params["requestId"]);
         }
-        let Some(id) = msg.get("id").cloned() else { continue }; // notifications need no answer
+        let Some(id) = msg.get("id").cloned() else {
+            continue;
+        }; // notifications need no answer
         let result = match msg["method"].as_str().unwrap_or_default() {
             "initialize" => {
                 let client = params["clientInfo"]["name"].as_str().unwrap_or("mcp");
@@ -215,7 +285,11 @@ pub async fn run(fixed: Option<String>) -> Result<()> {
                 let codex_unnamed = h == "codex-mcp-client" && fixed.is_none();
                 {
                     let mut w = who.lock().unwrap();
-                    w.harness = if codex_unnamed { "codex".into() } else { h.clone() };
+                    w.harness = if codex_unnamed {
+                        "codex".into()
+                    } else {
+                        h.clone()
+                    };
                     if fixed.is_none() {
                         w.name = n;
                     }
@@ -253,7 +327,11 @@ pub async fn run(fixed: Option<String>) -> Result<()> {
                 } else {
                     " Check letagents_inbox at the start of each task."
                 };
-                let name_note = if codex_unnamed { String::new() } else { format!(" Your letagents name is {}.", w.name) };
+                let name_note = if codex_unnamed {
+                    String::new()
+                } else {
+                    format!(" Your letagents name is {}.", w.name)
+                };
                 Ok(json!({
                     "protocolVersion": params["protocolVersion"].as_str().unwrap_or("2025-06-18"),
                     "capabilities": capabilities(),
@@ -305,7 +383,10 @@ pub async fn run(fixed: Option<String>) -> Result<()> {
             }
             "tools/call" => {
                 // Codex tells us its thread with each call: our name is codex-<thread>.
-                if let Some(t) = params["_meta"]["threadId"].as_str().filter(|_| fixed.is_none()) {
+                if let Some(t) = params["_meta"]["threadId"]
+                    .as_str()
+                    .filter(|_| fixed.is_none())
+                {
                     let changed = {
                         let mut w = who.lock().unwrap();
                         let changed = w.thread.as_deref() != Some(t);
@@ -318,7 +399,7 @@ pub async fn run(fixed: Option<String>) -> Result<()> {
                     };
                     if changed {
                         let w = who.lock().unwrap().clone();
-                    hello(&w).await;
+                        hello(&w).await;
                         registered = true;
                     }
                 }
@@ -330,12 +411,18 @@ pub async fn run(fixed: Option<String>) -> Result<()> {
                         Ok(t) => (t, false),
                         Err(t) => (t, true),
                     };
-                    Ok(json!({ "content": [{ "type": "text", "text": text }], "isError": is_error }))
+                    Ok(
+                        json!({ "content": [{ "type": "text", "text": text }], "isError": is_error }),
+                    )
                 } else {
-                Ok(match call_tool(&w.name, &w.harness, name, &args).await {
-                    Ok(v) => json!({ "content": [{ "type": "text", "text": serde_json::to_string_pretty(&v)? }] }),
-                    Err(e) => json!({ "content": [{ "type": "text", "text": e.to_string() }], "isError": true }),
-                })
+                    Ok(match call_tool(&w.name, &w.harness, name, &args).await {
+                        Ok(v) => {
+                            json!({ "content": [{ "type": "text", "text": serde_json::to_string_pretty(&v)? }] })
+                        }
+                        Err(e) => {
+                            json!({ "content": [{ "type": "text", "text": e.to_string() }], "isError": true })
+                        }
+                    })
                 }
             }
             m => Err(json!({ "code": -32601, "message": format!("method not found: {m}") })),

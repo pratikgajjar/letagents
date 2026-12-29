@@ -1,6 +1,6 @@
 [package]
 name = "letagents"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2021"
 rust-version = "1.89"
 license = "MIT"
@@ -12,31 +12,20 @@ name = "letagents"
 path = "src/main.rs"
 
 [dependencies]
+letagents-core = { path = "../core" }
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
-base64 = "0.22"
-data-encoding = "2"
-rand = "0.8"
-ed25519-dalek = { version = "2", features = ["rand_core"] }
-x25519-dalek = { version = "2", features = ["static_secrets"] }
-hkdf = "0.12"
-sha2 = "0.10"
-hmac = "0.12"
-aes = { version = "0.8", features = ["zeroize"] }
-aes-gcm = { version = "0.10", features = ["zeroize"] }
-uuid = { version = "1", features = ["v4"] }
 tokio = { version = "1", features = ["full"] }
 tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
 futures-util = "0.3"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "socks"] }
-zeroize = { version = "1", features = ["serde"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-native-certs = "0.8"
 rustls-pemfile = "2"
 webpki-roots = "1"
-ml-kem = { version = "0.3.8", features = ["zeroize", "getrandom"] }
+zeroize = "1"
 
 [profile.release]
 lto = true

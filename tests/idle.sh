@@ -61,13 +61,15 @@ la alice daemon >"$T/alice.log" 2>&1 &
 PIDS+=($!)
 la bob daemon >"$T/bob.log" 2>&1 &
 BOB=$!
+PIDS+=($BOB)
 wait_for 30 grep -q "inbox: connected" "$T/alice.log" || die "alice daemon did not connect"
 wait_for 30 grep -q "inbox: connected" "$T/bob.log" || die "bob daemon did not connect"
 
 # bob goes away; alice's mail waits in his mailbox.
-kill "$BOB"; wait "$BOB" 2>/dev/null
+kill -- "-$BOB" 2>/dev/null || kill "$BOB"
+wait "$BOB" 2>/dev/null
 out=$(la alice send bob/worker "while you were away" --as planner 2>&1)
-sends=$(count "$T/relay.log" "la-do mailbox fetch")
+sends=$(count "$T/relay.log" "POST /v2/send/v2_.* 202")
 [ "$sends" -gt 0 ] || die "no mailbox request reached the relay ($out)"
 
 # The alarm runs at the idle deadline plus one minute.

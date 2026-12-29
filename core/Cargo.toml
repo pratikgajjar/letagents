@@ -1,0 +1,37 @@
+[package]
+name = "letagents-core"
+version = "0.8.0"
+edition = "2021"
+rust-version = "1.89"
+license = "MIT"
+description = "Shared letagents Protocol v2 identities, envelopes, and relay authentication"
+
+[features]
+default = ["fs"]
+fs = []
+worker-js = ["dep:js-sys", "getrandom02/js"]
+
+[dependencies]
+# Enable zeroizing round keys in the cipher used by aes-gcm.
+aes = { version = "0.8", features = ["zeroize"] }
+aes-gcm = { version = "0.10", features = ["zeroize"] }
+anyhow = "1"
+base64 = "0.22"
+data-encoding = "2"
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+hkdf = "0.12"
+hmac = "0.12"
+ml-kem = { version = "0.3.8", features = ["zeroize"] }
+rand = "0.8"
+rand_core = "0.10"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = "0.10"
+subtle = "2"
+uuid = { version = "1", default-features = false }
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+zeroize = { version = "1", features = ["derive", "serde"] }
+
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+getrandom02 = { package = "getrandom", version = "0.2", features = ["custom"] }
+js-sys = { version = "0.3", optional = true }
