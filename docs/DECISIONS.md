@@ -116,6 +116,8 @@ Setup is one line per machine: `install.sh | sh -s -- invite` on one side (keys,
 
 **Decision:** the daemon has no default agent for mail. A send or ask must name an agent (`<machine>/<agent>`), continue a conversation (an agent there wrote to the sender in the last hour), or match the contact's configured `--session`. Anything else is refused with `name an agent`. A reply goes to the asker by ask id; the link is stored in `spool.json` for 48 h, so it survives a timeout and a restart. A reply with no known ask, and a CLI call with no agent name, use the machine inbox (`inbox`), which is never pushed. `daemon --target` became `--notify`: it only gets contact requests.
 
+A router offers local mail to the named target's mailbox. The daemon keeps claimed mail in `spool.json` until delivery succeeds and tracks the claim in memory so concurrent inbox reads and retries skip it. A restart releases the claim. A replacement router can take over a failed offer using the same message id.
+
 **Why:** `--target` sent every unnamed message into one live session. Notes meant for other sessions (a note from `devbox/planner`, a reply from `devbox/docs-bot`) landed in the wrong agent's context. A misrouted message is worse than a refused one: the wrong agent may act on it, and the sender thinks it arrived. A refusal tells the sender at once how to fix the address.
 
 **Revisit when:** a machine runs one agent only. Then `contact add --session <agent>` gives it a default per contact, without a global one.
