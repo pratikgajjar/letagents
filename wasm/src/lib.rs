@@ -9,7 +9,7 @@ use std::alloc::{alloc_zeroed, dealloc, handle_alloc_error, Layout};
 use anyhow::Result;
 use letagents_core::{
     hash_drop_code, hash_invite_code, new_drop_code, open, random_hex, random_token, random_uuid,
-    seal, sign_relay_request, Identity, Inner, PeerKey, MAX_AGE_MS, RULE_KINDS, VERSION,
+    seal, sign_relay_request, Identity, Inner, PeerKey, MAX_AGE_MS, RULE_KINDS,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -140,7 +140,7 @@ fn json_response(value: &impl Serialize) -> Result<Vec<u8>> {
 fn call(request: Request, bytes: &[u8]) -> Result<Vec<u8>> {
     let value = match request {
         Request::Config => {
-            json!({ "version": VERSION, "ruleKinds": RULE_KINDS, "maxAge": MAX_AGE_MS })
+            json!({ "ruleKinds": RULE_KINDS, "maxAge": MAX_AGE_MS })
         }
         Request::Generate { name } => return identity_response(&Identity::generate(&name), None),
         Request::Load { identity } => {

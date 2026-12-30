@@ -22,8 +22,8 @@ import readline from 'node:readline';
 
 const [portFile, cmd, ...args] = process.argv.slice(2);
 const who = spawnSync(cmd, ['whoami'], { encoding: 'utf8' });
-if (who.status !== 0 || !/^address:\s+la2\./m.test(who.stdout)) {
-  console.error('bridge: the MCP tests need a Protocol v2 identity');
+if (who.status !== 0 || !/^address:\s+la\./m.test(who.stdout)) {
+  console.error('bridge: the MCP tests need a letagents identity');
   process.exit(1);
 }
 const child = spawn(cmd, args, { stdio: ['pipe', 'pipe', 'inherit'] });

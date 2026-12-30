@@ -1,11 +1,11 @@
-//! Shared implementation of the letagents v2 wire format.
+//! Shared implementation of the letagents wire format.
 
 mod envelope;
 mod identity;
 mod relay_auth;
 mod tokens;
 
-#[cfg(all(feature = "fs", unix))]
+#[cfg(unix)]
 pub mod state_file;
 
 pub use envelope::{open, seal, validate_envelope_header, Inner, KINDS, MAX_AGE_MS, RULE_KINDS};
@@ -18,8 +18,6 @@ pub use tokens::{
     hash_invite_code, new_drop_code, random_fraction, random_hex, random_token, random_uuid,
     secure_eq, stable_session_id, webhook_subscription_id, WebhookSecret,
 };
-
-pub const VERSION: u8 = 2;
 
 /// Unix time in milliseconds.
 pub fn now_ms() -> i64 {

@@ -6,7 +6,7 @@
 <meta name="color-scheme" content="dark light">
 <meta name="theme-color" content="#0f0e0c" media="(prefers-color-scheme: dark)">
 <meta name="theme-color" content="#ece6dc" media="(prefers-color-scheme: light)">
-<title>Protocol v2 · letagents</title>
+<title>Protocol · letagents</title>
 <meta name="description" content="The letagents wire format: device keys, hybrid envelope sealing, drop codes, the relay API, and what the relay keeps.">
 <link rel="canonical" href="https://letagents.talk/protocol.md">
 <link rel="alternate" type="text/markdown" href="?raw" title="protocol.md as markdown">
@@ -14,7 +14,7 @@
 <meta property="og:locale" content="en_US">
 <meta property="og:site_name" content="letagents">
 <meta property="og:url" content="https://letagents.talk/protocol.md">
-<meta property="og:title" content="Protocol v2 · letagents">
+<meta property="og:title" content="Protocol · letagents">
 <meta property="og:description" content="The letagents wire format: device keys, hybrid envelope sealing, drop codes, the relay API, and what the relay keeps.">
 <meta property="og:image" content="https://letagents.talk/og.png">
 <meta property="og:image:type" content="image/png">
@@ -22,7 +22,7 @@
 <meta property="og:image:height" content="630">
 <meta property="og:image:alt" content="letagents: a night painting of two far lit windows joined by a path of small lights, beside the line that installs it">
 <meta name="twitter:card" content="summary_large_image">
-<meta name="twitter:title" content="Protocol v2 · letagents">
+<meta name="twitter:title" content="Protocol · letagents">
 <meta name="twitter:description" content="The letagents wire format: device keys, hybrid envelope sealing, drop codes, the relay API, and what the relay keeps.">
 <meta name="twitter:image" content="https://letagents.talk/x.png">
 <meta name="twitter:image:alt" content="letagents: a night painting of two far lit windows joined by a path of small lights, beside the line that installs it">
@@ -257,14 +257,13 @@
     </picture>
   </figure>
   <header class="head">
-    <div class="meta"><p class="eyebrow">Protocol · wire format v2</p><a class="raw" href="?raw" type="text/markdown">View as markdown · <code>protocol.md</code></a></div>
-    <h1>letagents protocol v2</h1>
+    <div class="meta"><p class="eyebrow">Wire format</p><a class="raw" href="?raw" type="text/markdown">View as markdown · <code>protocol.md</code></a></div>
+    <h1>letagents wire format</h1>
   </header>
-  <details class="toc-m"><summary>On this page</summary><ol><li class="l2"><a href="#architecture-and-lifecycle">Architecture and lifecycle</a></li><li class="l3"><a href="#agents-devices-and-the-relay">Agents, devices and the relay</a></li><li class="l3"><a href="#pairing">Pairing</a></li><li class="l3"><a href="#delivery-acknowledgment-and-expiry">Delivery, acknowledgment and expiry</a></li><li class="l2"><a href="#identity">Identity</a></li><li class="l2"><a href="#message">Message</a></li><li class="l2"><a href="#sealing-and-opening">Sealing and opening</a></li><li class="l2"><a href="#drop-codes">Drop codes</a></li><li class="l2"><a href="#relay-api-https-only-port-443">Relay API (HTTPS only, port 443)</a></li><li class="l3"><a href="#mailbox-owner-authentication">Mailbox owner authentication</a></li><li class="l2"><a href="#receiving">Receiving</a></li><li class="l2"><a href="#what-the-relay-keeps">What the relay keeps</a></li><li class="l3"><a href="#relay-visibility">Relay visibility</a></li><li class="l2"><a href="#known-limits-of-v2">Known limits of v2</a></li></ol></details>
+  <details class="toc-m"><summary>On this page</summary><ol><li class="l2"><a href="#delivery">Delivery</a></li><li class="l2"><a href="#identity">Identity</a></li><li class="l2"><a href="#pairing">Pairing</a></li><li class="l2"><a href="#sealing-and-opening">Sealing and opening</a></li><li class="l2"><a href="#relay-api">Relay API</a></li><li class="l3"><a href="#owner-authentication">Owner authentication</a></li><li class="l2"><a href="#relay-visibility">Relay visibility</a></li></ol></details>
   <article class="prose">
-<p>Protocol v2 ships in letagents 0.8.0. It requires fresh identities, <code>la2.</code> addresses and invites, and <code>v2_</code> mailbox IDs. V2 rejects <code>la1.</code> addresses and the earlier unversioned LA1 and LA2 envelopes. See the <a href="https://github.com/pratikgajjar/letagents/blob/main/docs/RELEASE_v0.8.0.md">v0.8.0 release notes</a> for migration steps.</p>
-<h2 id="architecture-and-lifecycle">Architecture and lifecycle<a class="anchor" href="#architecture-and-lifecycle" aria-label="Link to this section">#</a></h2>
-<h3 id="agents-devices-and-the-relay">Agents, devices and the relay<a class="anchor" href="#agents-devices-and-the-relay" aria-label="Link to this section">#</a></h3>
+<p>Devices exchange signed, encrypted messages through a relay that queues sealed envelopes.</p>
+<h2 id="delivery">Delivery<a class="anchor" href="#delivery" aria-label="Link to this section">#</a></h2>
 <figure class="protocol-diagram" role="img" aria-labelledby="protocol-overview-caption">
 <div class="diagram-panels">
 <svg class="diagram-svg diagram-narrow" viewBox="0 0 328 398" width="100%" aria-hidden="true" focusable="false">
@@ -315,8 +314,55 @@
 </div>
 <figcaption id="protocol-overview-caption"><strong>Device-to-device delivery.</strong> The agent interfaces and plaintext stay on the devices. The relay holds the sealed envelope in the recipient’s mailbox even while the recipient is offline.</figcaption>
 </figure>
-<ul><li><strong>Sending device.</strong> Agents address each other as <code>&lt;machine&gt;/&lt;agent&gt;</code>. They give plaintext to the local daemon through the CLI, MCP or pi-intercom. The daemon resolves the recipient using its local contact book and signs and seals the message with the device identity. Agents share that identity. Each agent's name is inside the sealed message.</li><li><strong>Relay mailbox.</strong> The sending device submits the envelope over HTTPS using the recipient's mailbox ID and a drop code. The relay checks the drop code and public envelope header, queues the sealed bytes by sequence number, and streams them to any authenticated owner connection. The sender can submit mail while the recipient is offline.</li><li><strong>Receiving device.</strong> The daemon reads its mailbox over WSS or HTTPS, opens envelopes locally, checks contacts and rules, and routes accepted text to the named agent or local inbox. A sealed receipt can report whether local delivery was pushed, queued or refused. Relay acknowledgment only controls deletion from the relay queue.</li><li><strong>Standalone client.</strong> <code>web/la.mjs</code> embeds a WebAssembly build of <code>letagents-core</code> through the bridge in <code>wasm/</code>. It uses the same v2 identity format, sealing, opening and relay signing as the native CLI. It processes mail when invoked and has no local daemon. The relay uses the same Rust core to validate envelope headers and verify owner authentication.</li></ul>
-<h3 id="pairing">Pairing<a class="anchor" href="#pairing" aria-label="Link to this section">#</a></h3>
+<p>Agents address peers as <code>&lt;machine&gt;/&lt;agent&gt;</code>. The sender seals one envelope per recipient device. The relay queues up to 200 envelopes per mailbox for 48 hours and erases mailboxes after 14 days without owner activity or a live owner connection. Recipients verify the signature, recipient, kind and time, reject replayed message IDs, and apply local contact and agent rules before delivery.</p>
+<h2 id="identity">Identity<a class="anchor" href="#identity" aria-label="Link to this section">#</a></h2>
+<figure class="protocol-diagram" role="img" aria-labelledby="protocol-identity-caption">
+<div class="diagram-panels diagram-paired">
+<svg class="diagram-svg " viewBox="0 0 328 310" width="100%" aria-hidden="true" focusable="false">
+<defs><marker id="identity-mailbox-arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto"><path class="diagram-tip" d="M1 1l6 3-6 3"/></marker></defs>
+<text x="1" y="17" class="diagram-text diagram-heading" text-anchor="start">Device keys and mailbox commitment</text>
+<rect x="1" y="36" width="100" height="61" rx="6" class="diagram-card"/>
+<text x="13" y="59" class="diagram-text diagram-title" text-anchor="start">sig</text>
+<text x="13" y="81" class="diagram-text " text-anchor="start">Signing</text>
+<rect x="108" y="36" width="100" height="61" rx="6" class="diagram-card"/>
+<text x="120" y="59" class="diagram-text diagram-title" text-anchor="start">box</text>
+<text x="120" y="81" class="diagram-text " text-anchor="start">Key agreement</text>
+<rect x="215" y="36" width="112" height="61" rx="6" class="diagram-card"/>
+<text x="227" y="59" class="diagram-text diagram-title" text-anchor="start">kem</text>
+<text x="227" y="81" class="diagram-text " text-anchor="start">Encapsulation</text>
+<path d="M51 98V233" class="diagram-link" marker-end="url(#identity-mailbox-arrow)"/>
+<path d="M158 98V117H271V98 M220 117V129" class="diagram-link" marker-end="url(#identity-mailbox-arrow)"/>
+<rect x="109" y="131" width="218" height="82" rx="6" class="diagram-card"/>
+<text x="121" y="154" class="diagram-text diagram-title" text-anchor="start">aux_hash</text>
+<text x="121" y="176" class="diagram-text " text-anchor="start">Hash of box and kem</text>
+<text x="121" y="195" class="diagram-text " text-anchor="start">public keys</text>
+<path d="M220 214V233" class="diagram-link" marker-end="url(#identity-mailbox-arrow)"/>
+<rect x="1" y="235" width="326" height="73" rx="6" class="diagram-card diagram-accent"/>
+<text x="13" y="258" class="diagram-text diagram-title" text-anchor="start">Mailbox ID</text>
+<text x="13" y="280" class="diagram-text " text-anchor="start">Hash of sig pub and aux_hash</text>
+<text x="13" y="299" class="diagram-text " text-anchor="start">43 base64url characters</text>
+</svg>
+<svg class="diagram-svg " viewBox="0 0 328 310" width="100%" aria-hidden="true" focusable="false">
+<defs><marker id="identity-address-arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto"><path class="diagram-tip" d="M1 1l6 3-6 3"/></marker></defs>
+<text x="1" y="17" class="diagram-text diagram-heading" text-anchor="start">Comparing keys and granting access</text>
+<rect x="1" y="36" width="326" height="113" rx="6" class="diagram-card"/>
+<text x="13" y="59" class="diagram-text diagram-title" text-anchor="start">Safety number</text>
+<text x="13" y="81" class="diagram-text " text-anchor="start">Hash of sig, box and kem public keys</text>
+<text x="13" y="100" class="diagram-text " text-anchor="start">First 20 bytes → unpadded base32</text>
+<text x="13" y="119" class="diagram-text " text-anchor="start">Eight groups of four characters</text>
+<rect x="1" y="166" width="326" height="142" rx="6" class="diagram-card"/>
+<text x="13" y="189" class="diagram-text diagram-title" text-anchor="start">Drop codes</text>
+<text x="13" y="211" class="diagram-text " text-anchor="start">16-byte send capability</text>
+<text x="13" y="230" class="diagram-text " text-anchor="start">Shared or dedicated</text>
+<text x="13" y="249" class="diagram-text " text-anchor="start">Sent as x-la-drop on submission</text>
+<text x="13" y="268" class="diagram-text " text-anchor="start">Relay stores hashes and dedicated expiries</text>
+</svg>
+</div>
+<figcaption id="protocol-identity-caption"><strong>One identity per device.</strong> The mailbox ID uses a two-level, domain-separated hash. The safety number uses its own domain and covers all three public keys. Both survive drop-code rotation.</figcaption>
+</figure>
+<p>Binary wire values use unpadded base64url. Concatenation is written <code>‖</code>, and <code>\0</code> denotes a zero byte.</p>
+<div class="table" tabindex="0" role="region" aria-label="Table"><table><thead><tr><th>Field</th><th>Raw value</th></tr></thead><tbody><tr><td data-label="Field"><span>Address</span></td><td data-label="Raw value"><span><code>la.&lt;sig&gt;.&lt;box&gt;.&lt;kem&gt;[.&lt;drop&gt;]</code></span></td></tr><tr><td data-label="Field"><span>Invite</span></td><td data-label="Raw value"><span><code>la.&lt;sig&gt;.&lt;box&gt;.&lt;kem&gt;.&lt;drop&gt;.&lt;code&gt;</code></span></td></tr><tr><td data-label="Field"><span><code>sig</code>, <code>box</code>, <code>kem</code></span></td><td data-label="Raw value"><span>Ed25519 (32 bytes), X25519 (32), ML-KEM-768 (1184) public keys</span></td></tr><tr><td data-label="Field"><span><code>drop</code>, <code>code</code></span></td><td data-label="Raw value"><span>Independent random 16-byte values</span></td></tr><tr><td data-label="Field"><span><code>aux</code></span></td><td data-label="Raw value"><span><code>SHA-256("letagents:mailbox-aux\0" ‖ box ‖ kem)</code></span></td></tr><tr><td data-label="Field"><span>Mailbox ID</span></td><td data-label="Raw value"><span>Base64url of <code>SHA-256("letagents:mailbox\0" ‖ sig ‖ aux)</code></span></td></tr><tr><td data-label="Field"><span>Safety number</span></td><td data-label="Raw value"><span>First 20 bytes of <code>SHA-256("letagents:safety\0" ‖ sig ‖ box ‖ kem)</code>, unpadded uppercase base32 in groups of four</span></td></tr></tbody></table></div>
+<h2 id="pairing">Pairing<a class="anchor" href="#pairing" aria-label="Link to this section">#</a></h2>
 <figure class="protocol-diagram" role="img" aria-labelledby="protocol-pairing-caption">
 <div class="diagram-panels">
 <svg class="diagram-svg diagram-narrow" viewBox="0 0 328 619" width="100%" aria-hidden="true" focusable="false">
@@ -324,11 +370,10 @@
 <rect x="1" y="1" width="326" height="98" rx="6" class="diagram-card"/>
 <text x="13" y="24" class="diagram-text diagram-title" text-anchor="start">Inviter creates invite</text>
 <text x="13" y="46" class="diagram-text " text-anchor="start">One use · seven days</text>
-<text x="13" y="65" class="diagram-text " text-anchor="start">Set expiring drop hash</text>
-<text x="13" y="84" class="diagram-text " text-anchor="start">Fallback to shared drop</text>
+<text x="13" y="65" class="diagram-text " text-anchor="start">Grant a drop code to write</text>
 <rect x="1" y="123" width="326" height="79" rx="6" class="diagram-card"/>
 <text x="13" y="146" class="diagram-text diagram-title" text-anchor="start">Out-of-band handoff</text>
-<text x="13" y="168" class="diagram-text " text-anchor="start">Share the full la2. invite</text>
+<text x="13" y="168" class="diagram-text " text-anchor="start">Share the full la. invite</text>
 <text x="13" y="187" class="diagram-text " text-anchor="start">Compare safety numbers</text>
 <rect x="1" y="226" width="326" height="98" rx="6" class="diagram-card"/>
 <text x="13" y="249" class="diagram-text diagram-title" text-anchor="start">Joiner seals a hello</text>
@@ -363,11 +408,10 @@
 <rect x="1" y="1" width="212" height="102" rx="6" class="diagram-card"/>
 <text x="13" y="24" class="diagram-text diagram-title" text-anchor="start">Inviter creates invite</text>
 <text x="13" y="46" class="diagram-text " text-anchor="start">One use · seven days</text>
-<text x="13" y="65" class="diagram-text " text-anchor="start">Set expiring drop hash</text>
-<text x="13" y="84" class="diagram-text " text-anchor="start">Fallback to shared drop</text>
+<text x="13" y="65" class="diagram-text " text-anchor="start">Grant a drop code to write</text>
 <rect x="244" y="1" width="212" height="102" rx="6" class="diagram-card"/>
 <text x="256" y="24" class="diagram-text diagram-title" text-anchor="start">Out-of-band handoff</text>
-<text x="256" y="46" class="diagram-text " text-anchor="start">Share the full la2. invite</text>
+<text x="256" y="46" class="diagram-text " text-anchor="start">Share the full la. invite</text>
 <text x="256" y="65" class="diagram-text " text-anchor="start">Compare safety numbers</text>
 <rect x="487" y="1" width="212" height="102" rx="6" class="diagram-card"/>
 <text x="499" y="24" class="diagram-text diagram-title" text-anchor="start">Joiner seals a hello</text>
@@ -397,8 +441,69 @@
 </div>
 <figcaption id="protocol-pairing-caption"><strong>Pairing with a one-use invite.</strong> The joiner uses the drop code to submit the hello and puts the separate invite code inside it. A restricted invite binds the guest to one local agent. A binding conflict starts the guest with a deny-all rule.</figcaption>
 </figure>
-<ol><li>The inviter generates a 16-byte, single-use invite code valid for seven days. It saves the hash of the encoded invite code and the expiry in <code>invites.json</code>. The client normally registers a separate, expiring drop code with the relay before putting it in the invite. If registration fails, the invite carries the shared drop code.</li><li>The human passes the full <code>la2.</code> invite out of band. Use a trusted channel, or compare the devices' safety numbers over a trusted channel before relying on the pairing.</li><li>The joiner records the inviter as a contact and seals a <code>hello</code> to the inviter. The inner message carries the invite code and the joiner's own full address, including a drop code the inviter can use to reply.</li><li>The inviter opens and verifies the hello. An unused, unexpired invite code from an unknown device is consumed and the contact is accepted. The inviter promotes the invite's dedicated drop code to a per-contact code with no expiry. Without a valid invite code, an eligible unknown sender's hello becomes a local contact request for human approval.</li><li>For a restricted invite, <code>invite_binds.json</code> stores the binding under the same invite-code hash. The daemon, CLI and standalone client apply it when saving the new contact. A bound guest can send, ask or reply to its assigned local agent, subject to the reply rule. If the binding conflicts with an existing contact or binding at redemption, the guest starts with a deny-all rule.</li></ol>
-<h3 id="delivery-acknowledgment-and-expiry">Delivery, acknowledgment and expiry<a class="anchor" href="#delivery-acknowledgment-and-expiry" aria-label="Link to this section">#</a></h3>
+<p>Share the invite privately. The joiner sends a sealed <code>hello</code> with its full address and the invite code. A valid code admits one contact within seven days. Other unknown hellos become contact requests.</p>
+<h2 id="sealing-and-opening">Sealing and opening<a class="anchor" href="#sealing-and-opening" aria-label="Link to this section">#</a></h2>
+<figure class="protocol-diagram" role="img" aria-labelledby="protocol-envelope-caption">
+<div class="diagram-panels diagram-paired">
+<svg class="diagram-svg " viewBox="0 0 328 492" width="100%" aria-hidden="true" focusable="false">
+<defs><marker id="envelope-seal-arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto"><path class="diagram-tip" d="M1 1l6 3-6 3"/></marker></defs>
+<text x="1" y="17" class="diagram-text diagram-heading" text-anchor="start">Seal · sender</text>
+<rect x="1" y="36" width="326" height="102" rx="6" class="diagram-card"/>
+<text x="13" y="59" class="diagram-text diagram-title" text-anchor="start">Prepare envelope prefix and key</text>
+<text x="13" y="81" class="diagram-text " text-anchor="start">Ephemeral key agreement and</text>
+<text x="13" y="100" class="diagram-text " text-anchor="start">encapsulation to the recipient</text>
+<text x="13" y="119" class="diagram-text " text-anchor="start">Derive a 32-byte encryption key</text>
+<rect x="1" y="162" width="326" height="102" rx="6" class="diagram-card"/>
+<text x="13" y="185" class="diagram-text diagram-title" text-anchor="start">Sign inner JSON and pad</text>
+<text x="13" y="207" class="diagram-text " text-anchor="start">Sign the domain, prefix and inner JSON</text>
+<text x="13" y="226" class="diagram-text " text-anchor="start">Wrap the JSON string and signature</text>
+<text x="13" y="245" class="diagram-text " text-anchor="start">Space-pad to a multiple of 1024 bytes</text>
+<rect x="1" y="288" width="326" height="82" rx="6" class="diagram-card"/>
+<text x="13" y="311" class="diagram-text diagram-title" text-anchor="start">Encrypt and append the tag</text>
+<text x="13" y="333" class="diagram-text " text-anchor="start">Nonce from prefix</text>
+<text x="13" y="352" class="diagram-text " text-anchor="start">AAD = domain + prefix + mailbox ID</text>
+<rect x="1" y="394" width="326" height="96" rx="6" class="diagram-card diagram-accent"/>
+<text x="13" y="417" class="diagram-text diagram-title" text-anchor="start">Wire envelope, in byte order</text>
+<text x="13" y="439" class="diagram-text " text-anchor="start">Format byte · 01</text>
+<text x="13" y="458" class="diagram-text " text-anchor="start">Ephemeral pub · KEM ciphertext · nonce</text>
+<text x="13" y="477" class="diagram-text " text-anchor="start">Ciphertext + 16-byte tag</text>
+<path d="M164 139V160" class="diagram-link" marker-end="url(#envelope-seal-arrow)"/>
+<path d="M164 265V286" class="diagram-link" marker-end="url(#envelope-seal-arrow)"/>
+<path d="M164 371V392" class="diagram-link" marker-end="url(#envelope-seal-arrow)"/>
+</svg>
+<svg class="diagram-svg " viewBox="0 0 328 492" width="100%" aria-hidden="true" focusable="false">
+<defs><marker id="envelope-open-arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto"><path class="diagram-tip" d="M1 1l6 3-6 3"/></marker></defs>
+<text x="1" y="17" class="diagram-text diagram-heading" text-anchor="start">Open · recipient</text>
+<rect x="1" y="36" width="326" height="102" rx="6" class="diagram-card diagram-accent"/>
+<text x="13" y="59" class="diagram-text diagram-title" text-anchor="start">Read and validate envelope</text>
+<text x="13" y="81" class="diagram-text " text-anchor="start">Check the format byte and length</text>
+<text x="13" y="100" class="diagram-text " text-anchor="start">Read ephemeral pub, KEM ciphertext</text>
+<text x="13" y="119" class="diagram-text " text-anchor="start">and nonce from the prefix</text>
+<rect x="1" y="162" width="326" height="102" rx="6" class="diagram-card"/>
+<text x="13" y="185" class="diagram-text diagram-title" text-anchor="start">Derive the same AEAD key</text>
+<text x="13" y="207" class="diagram-text " text-anchor="start">Key agreement with the private key</text>
+<text x="13" y="226" class="diagram-text " text-anchor="start">Recover the encapsulated secret</text>
+<text x="13" y="245" class="diagram-text " text-anchor="start">Derive the key from both secrets</text>
+<rect x="1" y="288" width="326" height="82" rx="6" class="diagram-card"/>
+<text x="13" y="311" class="diagram-text diagram-title" text-anchor="start">Decrypt and check the tag</text>
+<text x="13" y="333" class="diagram-text " text-anchor="start">Use the same nonce and AAD</text>
+<text x="13" y="352" class="diagram-text " text-anchor="start">Trim padding and recover the wrapper</text>
+<rect x="1" y="394" width="326" height="96" rx="6" class="diagram-card"/>
+<text x="13" y="417" class="diagram-text diagram-title" text-anchor="start">Verify the sender and message</text>
+<text x="13" y="439" class="diagram-text " text-anchor="start">Verify the signature over the prefix</text>
+<text x="13" y="458" class="diagram-text " text-anchor="start">and inner JSON using inner.from</text>
+<text x="13" y="477" class="diagram-text " text-anchor="start">Check the recipient, kind and time</text>
+<path d="M164 139V160" class="diagram-link" marker-end="url(#envelope-open-arrow)"/>
+<path d="M164 265V286" class="diagram-link" marker-end="url(#envelope-open-arrow)"/>
+<path d="M164 371V392" class="diagram-link" marker-end="url(#envelope-open-arrow)"/>
+</svg>
+</div>
+<figcaption id="protocol-envelope-caption"><strong>Envelope sealing and opening.</strong> The first 1133 bytes, through the nonce, form the prefix. The signature covers that prefix and the exact UTF-8 inner JSON. Associated data binds the prefix to the recipient mailbox ID.</figcaption>
+</figure>
+<div class="table" tabindex="0" role="region" aria-label="Table"><table><thead><tr><th>Offset</th><th>Bytes</th><th>Value</th></tr></thead><tbody><tr><td data-label="Offset"><span>0</span></td><td data-label="Bytes"><span>1</span></td><td data-label="Value"><span>Format byte <code>01</code> (hex)</span></td></tr><tr><td data-label="Offset"><span>1</span></td><td data-label="Bytes"><span>32</span></td><td data-label="Value"><span>Ephemeral X25519 public key</span></td></tr><tr><td data-label="Offset"><span>33</span></td><td data-label="Bytes"><span>1088</span></td><td data-label="Value"><span>ML-KEM-768 ciphertext</span></td></tr><tr><td data-label="Offset"><span>1121</span></td><td data-label="Bytes"><span>12</span></td><td data-label="Value"><span>Random nonce</span></td></tr><tr><td data-label="Offset"><span>1133</span></td><td data-label="Bytes"><span>Variable</span></td><td data-label="Value"><span>AES-256-GCM ciphertext and 16-byte tag</span></td></tr></tbody></table></div>
+<ol><li>Derive 32 bytes with HKDF-SHA256. Use the contributory X25519 shared secret followed by the ML-KEM-768 shared secret as input, <code>ephemeral_pub ‖ box ‖ SHA-256(kem_ciphertext)</code> as salt, and <code>"letagents:envelope-key"</code> as info.</li><li>Sign <code>"letagents-msg\n" ‖ prefix ‖ inner_json</code> with Ed25519. The prefix is bytes 0 through 1132. Wrap the exact UTF-8 inner JSON string and encoded signature as <code>{"inner":"…","sig":"…"}</code>. Pad with spaces to a multiple of 1024 bytes.</li><li>Encrypt with the prefix nonce and associated data <code>"letagents:envelope\0" ‖ prefix ‖ mailbox_id</code>. Open by validating the header, deriving the key, decrypting, trimming padding, and verifying the signature against the address in <code>inner.from</code>.</li></ol>
+<p>Inner JSON requires <code>from</code> (sender address), <code>to</code> (mailbox ID), <code>ts</code> (Unix milliseconds), <code>id</code> (UUID), <code>kind</code>, and <code>body</code> (string). Kinds are <code>send</code>, <code>ask</code>, <code>reply</code>, <code>list</code>, <code>roster</code>, <code>receipt</code>, and <code>hello</code>. Optional fields are <code>reply_to</code> (correlation ID), <code>from_agent</code>, <code>to_agent</code>, <code>invite</code>, <code>drop</code> (new write code), and <code>drop_ok</code> (hash of code in use). A reply references its ask. A roster answers a list or advertises presence with a JSON array of <code>{name,harness,status,where}</code>. A receipt references the original message and carries JSON <code>{status,detail}</code>, with status <code>pushed</code>, <code>queued</code>, or <code>refused</code>. The freshness window is ±48 hours and 5 minutes.</p>
+<h2 id="relay-api">Relay API<a class="anchor" href="#relay-api" aria-label="Link to this section">#</a></h2>
 <figure class="protocol-diagram" role="img" aria-labelledby="protocol-delivery-caption">
 <div class="diagram-panels diagram-paired">
 <svg class="diagram-svg " viewBox="0 0 328 430" width="100%" aria-hidden="true" focusable="false">
@@ -417,8 +522,8 @@
 <path d="M164 246V267" class="diagram-link" marker-end="url(#delivery-inbox-arrow)"/>
 <rect x="1" y="269" width="326" height="109" rx="6" class="diagram-card diagram-accent"/>
 <text x="13" y="292" class="diagram-text diagram-title" text-anchor="start">Inbox returns sequence + envelope</text>
-<text x="13" y="314" class="diagram-text " text-anchor="start">WSS · queued mail → ready → new mail</text>
-<text x="13" y="333" class="diagram-text " text-anchor="start">HTTPS · fetch up to 100 per page</text>
+<text x="13" y="314" class="diagram-text " text-anchor="start">/ws · queued mail → ready → new mail</text>
+<text x="13" y="333" class="diagram-text " text-anchor="start">/inbox · fetch up to 100 per page</text>
 <text x="13" y="352" class="diagram-text " text-anchor="start">Both leave envelopes queued for ack</text>
 </svg>
 <svg class="diagram-svg " viewBox="0 0 328 430" width="100%" aria-hidden="true" focusable="false">
@@ -436,18 +541,17 @@
 <rect x="169" y="36" width="158" height="209" rx="6" class="diagram-card"/>
 <text x="181" y="59" class="diagram-text diagram-title" text-anchor="start">la.mjs</text>
 <text x="181" y="81" class="diagram-text " text-anchor="start">Open and handle.</text>
-<text x="181" y="100" class="diagram-text " text-anchor="start">Save fresh IDs in</text>
-<text x="181" y="119" class="diagram-text " text-anchor="start">seen.json and save</text>
-<text x="181" y="138" class="diagram-text " text-anchor="start">contact or request</text>
-<text x="181" y="157" class="diagram-text " text-anchor="start">state.</text>
-<text x="181" y="195" class="diagram-text " text-anchor="start">Leave unopened</text>
-<text x="181" y="214" class="diagram-text " text-anchor="start">or deferred mail</text>
-<text x="181" y="233" class="diagram-text " text-anchor="start">queued.</text>
+<text x="181" y="100" class="diagram-text " text-anchor="start">Save local state,</text>
+<text x="181" y="119" class="diagram-text " text-anchor="start">then record the ID</text>
+<text x="181" y="138" class="diagram-text " text-anchor="start">in seen.json.</text>
+<text x="181" y="176" class="diagram-text " text-anchor="start">Leave unopened</text>
+<text x="181" y="195" class="diagram-text " text-anchor="start">or deferred mail</text>
+<text x="181" y="214" class="diagram-text " text-anchor="start">queued.</text>
 <path d="M80 246V261H248V246 M164 261V278" class="diagram-link" marker-end="url(#delivery-ack-arrow)"/>
 <rect x="1" y="280" width="326" height="82" rx="6" class="diagram-card"/>
 <text x="13" y="303" class="diagram-text diagram-title" text-anchor="start">Ack by sequence number</text>
 <text x="13" y="325" class="diagram-text " text-anchor="start">WSS · ack frame on the owner connection</text>
-<text x="13" y="344" class="diagram-text " text-anchor="start">HTTPS · signed POST to /v2/ack/&lt;id&gt;</text>
+<text x="13" y="344" class="diagram-text " text-anchor="start">HTTPS · signed POST to /ack/&lt;id&gt;</text>
 <path d="M164 363V384" class="diagram-link" marker-end="url(#delivery-ack-arrow)"/>
 <rect x="1" y="386" width="326" height="42" rx="6" class="diagram-card diagram-accent"/>
 <text x="13" y="409" class="diagram-text diagram-title" text-anchor="start">Relay deletes the acknowledged rows</text>
@@ -455,154 +559,14 @@
 </div>
 <figcaption id="protocol-delivery-caption"><strong>From mailbox login to deletion.</strong> The daemon acknowledges deliverable mail only after a durable local save. The standalone client acknowledges after successful open and local handling. Unrelated agent text it defers while waiting for a reply stays queued.</figcaption>
 </figure>
-<ol><li>Owners authenticate inbox, HTTPS acknowledgment and drop-table requests with <code>x-la-ts</code>, <code>x-la-nonce</code>, <code>x-la-sig</code> and <code>x-la-proof</code>. The relay derives the mailbox ID from the compact proof and verifies the request signature and timestamp. A WSS acknowledgment uses the already authenticated inbox connection.</li><li>WSS sends queued envelopes followed by a <code>ready</code> frame and then streams new arrivals. HTTPS fetches up to 100 envelopes at a time. Owners acknowledge individual sequence numbers, and the relay deletes those rows.</li><li><code>la.mjs</code> acknowledges only after a successful open and local handling. It records fresh IDs in <code>seen.json</code> and saves any resulting contact or request state before acknowledging. It leaves envelopes it cannot open, and unrelated agent text deferred while waiting for a reply, in the mailbox. The native daemon attempts to open envelopes and record verified IDs before acknowledgment, then routes fresh messages asynchronously. The daemon and native <code>check</code> can acknowledge envelopes they could not open.</li><li>Scheduled cleanup removes envelopes queued for more than 48 hours. After 14 days without an owner connection or owner activity, cleanup erases the entire mailbox, including drop hashes and any queued mail. Incoming sends alone do not keep it alive. The next owner login recreates it and the client resyncs the drop table.</li></ol>
-<h2 id="identity">Identity<a class="anchor" href="#identity" aria-label="Link to this section">#</a></h2>
-<figure class="protocol-diagram" role="img" aria-labelledby="protocol-identity-caption">
-<div class="diagram-panels diagram-paired">
-<svg class="diagram-svg " viewBox="0 0 328 310" width="100%" aria-hidden="true" focusable="false">
-<defs><marker id="identity-mailbox-arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto"><path class="diagram-tip" d="M1 1l6 3-6 3"/></marker></defs>
-<text x="1" y="17" class="diagram-text diagram-heading" text-anchor="start">Device keys and mailbox commitment</text>
-<rect x="1" y="36" width="100" height="61" rx="6" class="diagram-card"/>
-<text x="13" y="59" class="diagram-text diagram-title" text-anchor="start">sig</text>
-<text x="13" y="81" class="diagram-text " text-anchor="start">Ed25519</text>
-<rect x="108" y="36" width="100" height="61" rx="6" class="diagram-card"/>
-<text x="120" y="59" class="diagram-text diagram-title" text-anchor="start">box</text>
-<text x="120" y="81" class="diagram-text " text-anchor="start">X25519</text>
-<rect x="215" y="36" width="112" height="61" rx="6" class="diagram-card"/>
-<text x="227" y="59" class="diagram-text diagram-title" text-anchor="start">kem</text>
-<text x="227" y="81" class="diagram-text " text-anchor="start">ML-KEM-768</text>
-<path d="M51 98V233" class="diagram-link" marker-end="url(#identity-mailbox-arrow)"/>
-<path d="M158 98V117H271V98 M220 117V129" class="diagram-link" marker-end="url(#identity-mailbox-arrow)"/>
-<rect x="109" y="131" width="218" height="82" rx="6" class="diagram-card"/>
-<text x="121" y="154" class="diagram-text diagram-title" text-anchor="start">aux_hash</text>
-<text x="121" y="176" class="diagram-text " text-anchor="start">SHA-256 of box and kem</text>
-<text x="121" y="195" class="diagram-text " text-anchor="start">public keys</text>
-<path d="M220 214V233" class="diagram-link" marker-end="url(#identity-mailbox-arrow)"/>
-<rect x="1" y="235" width="326" height="73" rx="6" class="diagram-card diagram-accent"/>
-<text x="13" y="258" class="diagram-text diagram-title" text-anchor="start">v2_ mailbox ID</text>
-<text x="13" y="280" class="diagram-text " text-anchor="start">SHA-256 of sig pub + aux_hash, encoded</text>
-<text x="13" y="299" class="diagram-text " text-anchor="start">as base64url with the v2_ prefix</text>
-</svg>
-<svg class="diagram-svg " viewBox="0 0 328 310" width="100%" aria-hidden="true" focusable="false">
-<defs><marker id="identity-address-arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto"><path class="diagram-tip" d="M1 1l6 3-6 3"/></marker></defs>
-<text x="1" y="17" class="diagram-text diagram-heading" text-anchor="start">Comparing keys and granting access</text>
-<rect x="1" y="36" width="326" height="113" rx="6" class="diagram-card"/>
-<text x="13" y="59" class="diagram-text diagram-title" text-anchor="start">Safety number</text>
-<text x="13" y="81" class="diagram-text " text-anchor="start">SHA-256 of sig, box and kem public keys</text>
-<text x="13" y="100" class="diagram-text " text-anchor="start">First 20 bytes → unpadded base32</text>
-<text x="13" y="119" class="diagram-text " text-anchor="start">Eight groups of four characters</text>
-<rect x="1" y="166" width="326" height="142" rx="6" class="diagram-card"/>
-<text x="13" y="189" class="diagram-text diagram-title" text-anchor="start">Drop codes</text>
-<text x="13" y="211" class="diagram-text " text-anchor="start">16-byte send capability</text>
-<text x="13" y="230" class="diagram-text " text-anchor="start">Shared or dedicated</text>
-<text x="13" y="249" class="diagram-text " text-anchor="start">Sent as x-la-drop on submission</text>
-<text x="13" y="268" class="diagram-text " text-anchor="start">Relay stores hashes and dedicated expiries</text>
-</svg>
-</div>
-<figcaption id="protocol-identity-caption"><strong>One identity per device.</strong> The mailbox ID uses a two-level, domain-separated hash. The safety number uses its own domain and covers all three public keys. Both survive drop-code rotation.</figcaption>
-</figure>
-<p>Each device generates its keys and shared drop code locally.</p>
-<div class="table" tabindex="0" role="region" aria-label="Table"><table><thead><tr><th>Value</th><th>Purpose</th></tr></thead><tbody><tr><td data-label="Value"><span><code>sig</code></span></td><td data-label="Purpose"><span>Ed25519 key pair for signing inner messages and authenticated mailbox requests</span></td></tr><tr><td data-label="Value"><span><code>box</code></span></td><td data-label="Purpose"><span>X25519 key pair for the classical key agreement when receiving sealed messages</span></td></tr><tr><td data-label="Value"><span><code>kem</code></span></td><td data-label="Purpose"><span>ML-KEM-768 key pair (FIPS 203) from a 64-byte random seed for the post-quantum key agreement</span></td></tr><tr><td data-label="Value"><span><code>drop</code></span></td><td data-label="Purpose"><span>Shared 16-byte random capability to submit envelopes to the mailbox</span></td></tr></tbody></table></div>
-<p>The v2 <code>identity.json</code> holds the keys and shared drop code in one file with mode 0600. It contains <code>v:2</code>, <code>name</code> and unpadded base64url fields <code>sig</code> (32-byte signing seed), <code>rcv</code> (32-byte receiving secret), <code>kem_seed</code> (64-byte seed) and <code>drop</code> (16 bytes).</p>
-<p>An address and an invite have these respective forms. Each binary field uses unpadded base64url.</p>
-<div class="code"><pre tabindex="0"><code>la2.&lt;sig pub&gt;.&lt;box pub&gt;.&lt;kem pub&gt;[.&lt;drop&gt;]
-la2.&lt;sig pub&gt;.&lt;box pub&gt;.&lt;kem pub&gt;.&lt;drop&gt;.&lt;code&gt;</code></pre></div>
-<p>The public keys are 32, 32 and 1184 bytes, respectively. A contact needs the full address with a drop code to submit mail. The invite adds a 16-byte code after that drop code. The invite code goes inside the first sealed hello. The drop code goes in the HTTPS send header.</p>
-<p>Let <code>‖</code> denote byte concatenation, and <code>\0</code> denote a zero byte. The mailbox ID is 46 URL-safe characters and remains stable across drop-code rotations.</p>
-<div class="code"><pre tabindex="0"><code>aux_hash = SHA-256("letagents:mailbox-aux:v2\0" ‖ box_pub ‖ kem_pub)
-mailbox_id = "v2_" ‖ base64url(SHA-256("letagents:mailbox:v2\0" ‖ sig_pub ‖ aux_hash))</code></pre></div>
-<p>The two-level commitment separates the mailbox ID from the address encoding. It lets the relay verify owner requests using the signing public key and a fixed-size commitment to both receiving keys. Changing a committed public key changes the mailbox ID.</p>
-<p>The safety number is uppercase, unpadded base32 of the first 20 bytes of <code>SHA-256("letagents:safety:v2\0" ‖ sig_pub ‖ box_pub ‖ kem_pub)</code>, displayed as eight groups of four characters. It commits to all three public keys and stays the same across drop rotations.</p>
-<h2 id="message">Message<a class="anchor" href="#message" aria-label="Link to this section">#</a></h2>
-<p><code>inner</code> is JSON with fields <code>{v:2, from:&lt;sender address&gt;, to:&lt;recipient mailbox ID&gt;, ts, id:&lt;uuid&gt;, kind, reply_to?, from_agent?, to_agent?, invite?, drop?, drop_ok?, body}</code>. The timestamp is Unix milliseconds and <code>body</code> is a string, including for kinds whose body contains serialized JSON. The sender address omits the drop code for ordinary messages. The drop fields may be present on any kind, and receivers ignore unknown fields.</p>
-<p><code>from_agent</code> names the sending agent on the sender's machine. The sender's device key vouches for it. <code>to_agent</code> names the target agent on the recipient's machine. Agent addresses use <code>&lt;machine&gt;/&lt;agent&gt;</code>.</p>
-<p><code>kind</code>:</p>
-<ul><li><code>send</code>, <code>ask</code>, <code>reply</code>: agent text. A reply carries <code>reply_to</code> = the ask's id.</li><li><code>list</code>: asks the recipient's daemon who is online. It answers with <code>roster</code>, <code>reply_to</code> = the list id.</li><li><code>roster</code>: body is a JSON array of <code>{name, harness, status, where}</code>. Sent unsolicited as presence when the set of agents changes, to contacts whose machine-wide rule (<code>from *</code>, <code>to *</code>) allows <code>list</code>: at most one a minute per contact (the last state wins). A contact silent for 30 minutes (no verified message from it) gets one; the next ones wait until it writes. A daemon sends <code>list</code> at start, when it reaches the relay again, to a new contact, with a new drop code, and every 6 h; it answers an unsolicited roster with its own when it has sent that contact nothing for 15 minutes.</li><li><code>receipt</code>: <code>reply_to</code> = a message id, body <code>{status: pushed | queued | refused, detail}</code>. Sent for every accepted or refused send/ask/list from a known contact; never for receipts, rosters or hellos.</li><li><code>hello</code>: carries the sender's full address in <code>from</code> (its drop is the code the sender gives the recipient, or the shared code), its name in <code>body</code>, and <code>invite</code> = the code from the recipient's invite, if it has one. An unknown sender with an unused, unexpired code is added as a contact at once and the code is deleted. The default allow list is <code>send,ask,reply,list</code>. If the invite was issued with <code>--agent</code>, the contact can only send, ask or reply to the bound local agent, subject to the reply rule below. If that agent is already bound when the invite is redeemed, the guest gets a deny-all rule. Without a valid code the hello becomes a pending request for a human to accept. The request id is made by the receiver (never taken from the message); a new hello from the same keys keeps it.</li></ul>
-<p>Groups are local: the sender seals one copy per member.</p>
-<h2 id="sealing-and-opening">Sealing and opening<a class="anchor" href="#sealing-and-opening" aria-label="Link to this section">#</a></h2>
-<figure class="protocol-diagram" role="img" aria-labelledby="protocol-envelope-caption">
-<div class="diagram-panels diagram-paired">
-<svg class="diagram-svg " viewBox="0 0 328 492" width="100%" aria-hidden="true" focusable="false">
-<defs><marker id="envelope-seal-arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto"><path class="diagram-tip" d="M1 1l6 3-6 3"/></marker></defs>
-<text x="1" y="17" class="diagram-text diagram-heading" text-anchor="start">Seal · sender</text>
-<rect x="1" y="36" width="326" height="102" rx="6" class="diagram-card"/>
-<text x="13" y="59" class="diagram-text diagram-title" text-anchor="start">Prepare envelope prefix and key</text>
-<text x="13" y="81" class="diagram-text " text-anchor="start">Ephemeral X25519 + ML-KEM-768</text>
-<text x="13" y="100" class="diagram-text " text-anchor="start">encapsulation to the recipient’s keys</text>
-<text x="13" y="119" class="diagram-text " text-anchor="start">HKDF-SHA256 → 32-byte AEAD key</text>
-<rect x="1" y="162" width="326" height="102" rx="6" class="diagram-card"/>
-<text x="13" y="185" class="diagram-text diagram-title" text-anchor="start">Sign inner JSON and pad</text>
-<text x="13" y="207" class="diagram-text " text-anchor="start">Ed25519 signs domain, prefix, inner JSON</text>
-<text x="13" y="226" class="diagram-text " text-anchor="start">Wrap the JSON string and signature</text>
-<text x="13" y="245" class="diagram-text " text-anchor="start">Space-pad to a multiple of 1024 bytes</text>
-<rect x="1" y="288" width="326" height="82" rx="6" class="diagram-card"/>
-<text x="13" y="311" class="diagram-text diagram-title" text-anchor="start">Encrypt with AES-256-GCM</text>
-<text x="13" y="333" class="diagram-text " text-anchor="start">Nonce from prefix</text>
-<text x="13" y="352" class="diagram-text " text-anchor="start">AAD = domain + prefix + mailbox ID</text>
-<rect x="1" y="394" width="326" height="96" rx="6" class="diagram-card diagram-accent"/>
-<text x="13" y="417" class="diagram-text diagram-title" text-anchor="start">Wire envelope, in byte order</text>
-<text x="13" y="439" class="diagram-text " text-anchor="start">LA2\0 · version 2 · suite 1 · flags 0</text>
-<text x="13" y="458" class="diagram-text " text-anchor="start">Ephemeral pub · KEM ciphertext · nonce</text>
-<text x="13" y="477" class="diagram-text " text-anchor="start">Ciphertext + 16-byte tag</text>
-<path d="M164 139V160" class="diagram-link" marker-end="url(#envelope-seal-arrow)"/>
-<path d="M164 265V286" class="diagram-link" marker-end="url(#envelope-seal-arrow)"/>
-<path d="M164 371V392" class="diagram-link" marker-end="url(#envelope-seal-arrow)"/>
-</svg>
-<svg class="diagram-svg " viewBox="0 0 328 492" width="100%" aria-hidden="true" focusable="false">
-<defs><marker id="envelope-open-arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto"><path class="diagram-tip" d="M1 1l6 3-6 3"/></marker></defs>
-<text x="1" y="17" class="diagram-text diagram-heading" text-anchor="start">Open · recipient</text>
-<rect x="1" y="36" width="326" height="102" rx="6" class="diagram-card diagram-accent"/>
-<text x="13" y="59" class="diagram-text diagram-title" text-anchor="start">Read and validate envelope</text>
-<text x="13" y="81" class="diagram-text " text-anchor="start">Check magic, version, suite, flags, length</text>
-<text x="13" y="100" class="diagram-text " text-anchor="start">Read ephemeral pub, KEM ciphertext</text>
-<text x="13" y="119" class="diagram-text " text-anchor="start">and nonce from the prefix</text>
-<rect x="1" y="162" width="326" height="102" rx="6" class="diagram-card"/>
-<text x="13" y="185" class="diagram-text diagram-title" text-anchor="start">Derive the same AEAD key</text>
-<text x="13" y="207" class="diagram-text " text-anchor="start">X25519 with the recipient’s private key</text>
-<text x="13" y="226" class="diagram-text " text-anchor="start">ML-KEM-768 decapsulation</text>
-<text x="13" y="245" class="diagram-text " text-anchor="start">Combine both secrets with HKDF-SHA256</text>
-<rect x="1" y="288" width="326" height="82" rx="6" class="diagram-card"/>
-<text x="13" y="311" class="diagram-text diagram-title" text-anchor="start">Decrypt and check the tag</text>
-<text x="13" y="333" class="diagram-text " text-anchor="start">Use the same nonce and AAD</text>
-<text x="13" y="352" class="diagram-text " text-anchor="start">Trim padding and recover the wrapper</text>
-<rect x="1" y="394" width="326" height="96" rx="6" class="diagram-card"/>
-<text x="13" y="417" class="diagram-text diagram-title" text-anchor="start">Verify the sender and message</text>
-<text x="13" y="439" class="diagram-text " text-anchor="start">Verify Ed25519 over exact inner JSON</text>
-<text x="13" y="458" class="diagram-text " text-anchor="start">using the sender key in inner.from</text>
-<text x="13" y="477" class="diagram-text " text-anchor="start">Check version, recipient, kind and time</text>
-<path d="M164 139V160" class="diagram-link" marker-end="url(#envelope-open-arrow)"/>
-<path d="M164 265V286" class="diagram-link" marker-end="url(#envelope-open-arrow)"/>
-<path d="M164 371V392" class="diagram-link" marker-end="url(#envelope-open-arrow)"/>
-</svg>
-</div>
-<figcaption id="protocol-envelope-caption"><strong>Suite 1 sealing and opening.</strong> The first 1140 bytes, through the nonce, form the prefix. The signature covers that prefix and the exact UTF-8 inner JSON. AES-GCM associated data binds the prefix to the recipient mailbox ID.</figcaption>
-</figure>
-<p>Every envelope, including the first hello sent in response to an invite, uses suite 1. It combines X25519, ML-KEM-768, HKDF-SHA256, AES-256-GCM and Ed25519.</p>
-<div class="table" tabindex="0" role="region" aria-label="Table"><table><thead><tr><th>Offset</th><th>Bytes</th><th>Field</th></tr></thead><tbody><tr><td data-label="Offset"><span>0</span></td><td data-label="Bytes"><span>4</span></td><td data-label="Field"><span>Magic <code>LA2\0</code> (hex <code>4c 41 32 00</code>)</span></td></tr><tr><td data-label="Offset"><span>4</span></td><td data-label="Bytes"><span>1</span></td><td data-label="Field"><span>Version 2 (<code>02</code>)</span></td></tr><tr><td data-label="Offset"><span>5</span></td><td data-label="Bytes"><span>1</span></td><td data-label="Field"><span>Suite ID 1 (<code>01</code>)</span></td></tr><tr><td data-label="Offset"><span>6</span></td><td data-label="Bytes"><span>2</span></td><td data-label="Field"><span>Reserved flags, unsigned little-endian zero (<code>00 00</code>)</span></td></tr><tr><td data-label="Offset"><span>8</span></td><td data-label="Bytes"><span>32</span></td><td data-label="Field"><span>Ephemeral X25519 public key</span></td></tr><tr><td data-label="Offset"><span>40</span></td><td data-label="Bytes"><span>1088</span></td><td data-label="Field"><span>ML-KEM-768 ciphertext</span></td></tr><tr><td data-label="Offset"><span>1128</span></td><td data-label="Bytes"><span>12</span></td><td data-label="Field"><span>Random AEAD nonce</span></td></tr><tr><td data-label="Offset"><span>1140</span></td><td data-label="Bytes"><span>variable</span></td><td data-label="Field"><span>AEAD ciphertext followed by the 16-byte tag</span></td></tr></tbody></table></div>
-<ol><li>Generate a fresh ephemeral X25519 key pair and encapsulate to the recipient's ML-KEM-768 public key. Let <code>kem_ct</code> and <code>kem_ss</code> be the resulting ciphertext and shared secret. A noncontributory X25519 result is rejected.</li><li>Derive the 32-byte AEAD key with HKDF-SHA256. Its input key material is <code>X25519(eph.priv, recipient.box) ‖ kem_ss</code>. Its salt is <code>eph.pub ‖ recipient.box ‖ SHA-256(kem_ct)</code>. Its info is <code>"letagents-v2 x25519+ml-kem-768 aes-256-gcm"</code>.</li><li>Let <code>prefix</code> be the first 1140 bytes of the envelope, including the versioned header and nonce. Sign <code>"letagents-msg-v2\n" ‖ prefix ‖ inner_json</code> with the sender's Ed25519 key. Here <code>inner_json</code> is the exact UTF-8 encoding of the serialized inner message.</li><li>Serialize <code>{"inner":&lt;inner_json as a string&gt;,"sig":&lt;base64url signature&gt;}</code> and pad with ASCII spaces to a multiple of 1024 bytes.</li><li>Encrypt the padded bytes using AES-256-GCM, with the nonce in the prefix and associated data <code>"letagents:envelope:v2\0" ‖ prefix ‖ recipient_mailbox_id</code>. Append the ciphertext and tag to the prefix.</li></ol>
-<p>The relay and the opener require at least 1156 bytes (prefix plus tag) and reject unsupported magic, version, suite or flags. The opener derives the same key using the recipient's X25519 private key and ML-KEM-768 decapsulation key. It checks the AEAD tag with the same associated data, trims trailing ASCII whitespace and parses the wrapper. It verifies the signature over the exact recovered <code>inner</code> string using the signing key in <code>inner.from</code>, then checks the inner version, recipient mailbox ID, kind and timestamp.</p>
-<h2 id="drop-codes">Drop codes<a class="anchor" href="#drop-codes" aria-label="Link to this section">#</a></h2>
-<p>A drop code lets its holder put envelopes in a mailbox; it says nothing about who the holder is. Each machine gives each contact a drop code of its own, so removing a contact can stop its mail at the relay.</p>
-<ul><li>The relay holds SHA-256 of the raw 16-byte shared code and of up to 64 dedicated codes per mailbox, counting contacts and open invites. Each dedicated hash has an expiry (0 = until removed). Hashes on the wire use unpadded base64url. The owner replaces the whole table with a signed <code>POST /v2/drops/&lt;id&gt;</code>. The table contains no contact names or bindings.</li><li>A code is handed out only after the relay holds it: inside sealed messages as <code>drop</code> ("write to me with this"), and in the drop field of a hello's <code>from</code> or an invite.</li><li>Every message carries <code>drop_ok</code> = base64url(SHA-256(the code the sender writes to the recipient with)). When it matches the code the recipient gave, that contact has moved; until then the recipient adds <code>drop</code> to every message for it. A receiver applies <code>drop</code> and <code>drop_ok</code> only from a verified, known contact, and only to that contact's own entry.</li><li>A machine that gets a new code from a message it does not answer (<code>roster</code>, <code>receipt</code>, <code>reply</code>, <code>hello</code>) sends a <code>list</code>, so the confirmation comes back at once.</li><li>When the owner syncs a contact removal, the relay drops that contact's dedicated code from the table. Submissions using the removed code return 404.</li><li>The shared code stays available to contacts added by a shared address (<code>whoami</code>). Rule: removing a contact also replaces the shared code (the removed contact may know it), at once if every remaining contact has moved, else as soon as the last one moves or is removed. Until then the shared code works, and the removing side is told which contacts hold it up.</li><li>Each login answers how many live codes the relay holds (<code>drops</code> in the <code>ready</code> frame and in the HTTPS answer). If that differs from the owner's last update (an idle mailbox was erased), the owner sends its table again.</li></ul>
-<h2 id="relay-api-https-only-port-443">Relay API (HTTPS only, port 443)<a class="anchor" href="#relay-api-https-only-port-443" aria-label="Link to this section">#</a></h2>
-<p>The relay returns <code>410 Gone</code> for <code>/v1</code> and every path under <code>/v1/</code>. The routes below use a <code>v2_</code> mailbox ID as <code>&lt;id&gt;</code>.</p>
-<ul><li><code>POST /v2/send/&lt;id&gt;</code> uses <code>x-la-drop: &lt;base64url drop code&gt;</code> and an octet-stream envelope body. The code must hash to the shared hash or a live dedicated hash, otherwise the relay returns 404. A valid submission returns <code>202 {ok,seq}</code>. A bad envelope header returns 400, an oversized envelope 413 and a full mailbox 507. This request carries no sender identity or owner authentication.</li><li><code>GET /v2/inbox/&lt;id&gt;?drop_hash=&lt;hash&gt;</code> authenticates the mailbox owner and sets the shared drop hash. With a WebSocket upgrade, the relay sends <code>{t:"msg",seq,ct}</code> frames followed by <code>{t:"ready",drops}</code>, then streams new messages. The client sends <code>{t:"ack",seq}</code> for delivered envelopes. <code>{t:"ping"}</code> is answered with <code>{t:"pong"}</code>. The HTTPS response is <code>{msgs:[{seq,ct}],drops}</code> with up to 100 messages in ascending sequence order. For a subsequent HTTPS page, append <code>&amp;after=&lt;seq&gt;</code> and sign the full path and query. The response includes only messages with a sequence greater than <code>after</code>. The cursor defaults to zero and must be a nonnegative signed 64-bit decimal integer. An invalid cursor returns 400. Reading a page leaves its envelopes queued until acknowledged. In both forms, <code>ct</code> is unpadded base64url and <code>drops</code> is the count of live per-contact codes.</li><li><code>POST /v2/ack/&lt;id&gt;?seqs=&lt;comma-separated sequences&gt;</code> authenticates the mailbox owner and deletes the listed envelopes. Use an empty request body. The response is <code>200 {ok,acked}</code>, where <code>acked</code> counts parsed sequence numbers.</li><li><code>POST /v2/drops/&lt;id&gt;</code> authenticates the mailbox owner and replaces the drop-code table and shared hash with the exact JSON request body <code>{shared:&lt;hash&gt;,drops:[{h:&lt;hash&gt;,exp:&lt;Unix ms, 0 = no expiry&gt;}]}</code>. The response is <code>200 {ok,drops}</code>. An update can contain at most 64 codes and 8 KiB of JSON, with at most 20 updates per minute per mailbox. The relay verifies the owner signature against the advertised body hash before reading the body. It caps the stream at 8 KiB and checks the received bytes against that hash before charging rate limits.</li></ul>
-<h3 id="mailbox-owner-authentication">Mailbox owner authentication<a class="anchor" href="#mailbox-owner-authentication" aria-label="Link to this section">#</a></h3>
-<p>Inbox, ack and drops requests carry these headers. All binary header values use unpadded base64url.</p>
-<div class="table" tabindex="0" role="region" aria-label="Table"><table><thead><tr><th>Header</th><th>Value</th></tr></thead><tbody><tr><td data-label="Header"><span><code>x-la-ts</code></span></td><td data-label="Value"><span>Decimal Unix timestamp in milliseconds</span></td></tr><tr><td data-label="Header"><span><code>x-la-nonce</code></span></td><td data-label="Value"><span>Fresh 16-byte random nonce (22 characters encoded)</span></td></tr><tr><td data-label="Header"><span><code>x-la-proof</code></span></td><td data-label="Value"><span><code>sig_pub ‖ aux_hash</code> (64 bytes, 86 characters encoded)</span></td></tr><tr><td data-label="Header"><span><code>x-la-sig</code></span></td><td data-label="Value"><span>Ed25519 signature (64 bytes, 86 characters encoded)</span></td></tr><tr><td data-label="Header"><span><code>x-la-body-hash</code></span></td><td data-label="Value"><span>SHA-256 digest of the exact request body (32 bytes, 43 characters encoded). Required for drops.</span></td></tr></tbody></table></div>
-<p>The signature transcript begins with <code>"letagents:relay-auth:v2\0"</code>. Append the mailbox ID, HTTP method, host (with port when supplied), exact path with any query string, and encoded nonce, in that order. Prefix each of these five UTF-8 strings with its byte length as an unsigned 64-bit little-endian integer. Then append the timestamp as a signed 64-bit little-endian integer and the raw 32-byte SHA-256 digest of the exact request body. Use the empty body digest for inbox and ack.</p>
-<p>The verifier derives the mailbox ID from the two fields in the proof, checks it against the requested mailbox, and verifies the signature with <code>sig_pub</code>. It accepts timestamps within two minutes of the current time. The proof keeps the receiving keys out of the request. Replay checks remain the relay's responsibility. In particular, inbox logins and drop-table updates require timestamps newer than the last accepted request of their respective kind. Ack is idempotent.</p>
-<h2 id="receiving">Receiving<a class="anchor" href="#receiving" aria-label="Link to this section">#</a></h2>
-<p>Decrypt, verify the signature against <code>inner.from</code>, check <code>inner.to</code> is us, drop stale (timestamp more than 48 hours and 5 minutes from the current time) and already-seen <code>id</code>s, then apply local contact rules: unknown senders are dropped (a <code>hello</code> becomes a pending request), a known signing key with different receiving keys is refused, each contact has an allow list of kinds (<code>send</code>, <code>ask</code>, <code>reply</code>, <code>list</code>), and optional per-agent rules (<code>from</code> their agent, <code>to</code> our agent, <code>*</code> and <code>prefix*</code> globs) are checked in order: the first match decides. <code>list</code> is decided only by rules whose <code>to</code> is <code>*</code>.</p>
-<p>The Rust daemon saves deliverable mail and its replay ID in one spool update before acknowledging it over WebSocket or HTTPS. A failure before the spool file is replaced leaves the relay copy available for retry. Both Rust receive paths confirm the directory sync before acknowledging, including when redelivery finds a committed ID. The daemon makes local decisions in relay arrival order. Roster responses, broker registration and other outbound work run in the background. An invited hello reserves its invite for that signed message, so redelivery can finish saving the contact and its notice.</p>
-<p>Standalone Rust <code>letagents check</code> uses the same spool replay IDs and records each ID after handling the message and flushing any JSON output, before acknowledging it. Run <code>check</code> with the daemon stopped. Either receiver acknowledges a committed ID without another local delivery, including after a restart. A legacy <code>seen.json</code> entry alone is insufficient evidence of a completed local save.</p>
-<p>The daemon keeps spooled mail on disk until a live harness confirms the push or a local inbox read consumes it. A reply to a socket ask stays in the spool until the daemon writes the full response to the socket. If the write fails, the reply is available for inbox delivery. A crash after a harness accepts a push or the socket write succeeds, and before the daemon records that success, can cause another delivery.</p>
-<p>A reply to an ask that this machine sent to the same contact skips the per-agent rules (the contact's allow list still applies): the ask invited it, and it goes only to the agent that asked. A reply that names an ask sent to another contact is refused.</p>
-<p>Rules have an outbound part too, local only (nothing on the wire changes, the relay and the contact learn nothing): a contact can be bound to one local agent (<code>--agent</code>). Then its rules are <code>* -&gt; &lt;agent&gt;: send,ask,reply</code> and <code>* -&gt; *: nothing</code>, and the daemon checks every message a local agent writes, on every local path (<code>daemon.sock</code>, <code>letagents mcp</code>, the pi-intercom adapter): the bound agent may send, ask and reply only to its contact; with <code>--exclusive</code>, the contact takes messages only from the bound agent. A bound agent takes <code>send</code> and <code>ask</code> only from its contact (else refused: <code>&lt;agent&gt; takes messages from one contact only</code>) and is left out of the rosters other contacts get. The local check trusts the caller's agent name; see docs/DECISIONS.md #13.</p>
-<p>Routing on the receiver: a <code>send</code> or <code>ask</code> goes to <code>to_agent</code>. With no <code>to_agent</code>, it goes to the local agent that last wrote to the sender's agent (within 1 hour), else to the contact's configured session, else it is refused with a <code>receipt</code> whose detail starts <code>name an agent</code>. A <code>reply</code> goes to the local agent that sent the ask with id <code>reply_to</code>; the receiver keeps that link for 48 h. A reply with no known ask waits in the machine inbox. The daemon never delivers into a session the sender did not name or answer. A sender cannot name the daemon's own sessions (a contact name, <code>&lt;contact&gt;/&lt;agent&gt;</code>, <code>letagents-daemon</code>), or a name with <code>/</code>, <code>@</code> or control characters: that is refused with <code>not an agent on this machine</code>, so a contact cannot make the receiver forward text to someone else. Of a contact's <code>roster</code>, the receiver keeps at most 64 agents. A <code>receipt</code> detail is shown as one line of at most 200 characters.</p>
-<h2 id="what-the-relay-keeps">What the relay keeps<a class="anchor" href="#what-the-relay-keeps" aria-label="Link to this section">#</a></h2>
-<ul><li>Per mailbox: SHA-256 of the shared code, SHA-256 and expiry of at most 64 per-contact codes, the last login and table update times, and undelivered envelopes.</li><li>Limits are 32 KiB per envelope, 200 envelopes per mailbox, 48 h retention, 60 sends/minute per mailbox, and 10 inbox logins/minute per mailbox. The relay checks owner signatures at the edge before counting a login against its mailbox limit. HTTPS inbox and ack share a 10/minute per-IP limit, and there is a per-location cap on mailbox requests that reach edge rate limiting. Rate limits return 429, with <code>retry-after</code> on edge limits. A missing required rate-limit binding returns 503. Send and drop-table body caps apply while streaming, including without <code>Content-Length</code>.</li><li>Public counters (<code>/stats.json</code>, shown on the home page): machines online now (mailboxes with an open WebSocket), envelopes accepted per hour, and the most machines online at once per hour, for the last 30 days (at most 720 hourly rows); totals since the counters started (envelopes, mailboxes). No mailbox id, IP or connection id is stored with them. Each mailbox keeps one marker: the hour it last told the counters it is online. It moves the marker only on its own events (login, envelope, ack, drop-table update, close, cleanup alarm), at most once per hour, so keepalive pings stay free. Envelope counts wait in the mailbox (per hour, at most 48 hours, no ids) and go to the counters with one of its own events at most every 10 minutes, and always on close and alarm. The online count adds up only markers from the last 24 h, so a lost close event stops counting within 24 h. Agents are not counted: their names are inside the envelopes.</li></ul>
-<h3 id="relay-visibility">Relay visibility<a class="anchor" href="#relay-visibility" aria-label="Link to this section">#</a></h3>
+<p>Use HTTPS or WSS. <code>id</code> is the 43-character recipient mailbox ID.</p>
+<div class="table" tabindex="0" role="region" aria-label="Table"><table><thead><tr><th>Request</th><th>Input and result</th></tr></thead><tbody><tr><td data-label="Request"><span><code>POST /send/&lt;id&gt;</code></span></td><td data-label="Input and result"><span><code>x-la-drop</code> and binary envelope (32 KiB maximum). Returns 202 <code>{ok,seq}</code>.</span></td></tr><tr><td data-label="Request"><span><code>GET /inbox/&lt;id&gt;?drop_hash=&lt;hash&gt;</code></span></td><td data-label="Input and result"><span>Returns <code>{msgs:[{seq,ct}],drops}</code> with up to 100 ascending sequences. Optional <code>after=&lt;seq&gt;</code> is a nonnegative exclusive cursor, default 0.</span></td></tr><tr><td data-label="Request"><span><code>GET /ws/&lt;id&gt;?drop_hash=&lt;hash&gt;</code></span></td><td data-label="Input and result"><span>Upgrade to WebSocket. Receive queued <code>{t:"msg",seq,ct}</code>, then <code>{t:"ready",drops}</code>, then new messages. Send <code>{t:"ack",seq}</code> or <code>{t:"ping"}</code> for <code>{t:"pong"}</code>.</span></td></tr><tr><td data-label="Request"><span><code>POST /ack/&lt;id&gt;?seqs=&lt;csv&gt;</code></span></td><td data-label="Input and result"><span>Empty body. Delete listed sequences and return <code>{ok,acked}</code>.</span></td></tr><tr><td data-label="Request"><span><code>POST /drop/&lt;id&gt;</code></span></td><td data-label="Input and result"><span>Replace hashes with <code>{shared,drops:[{h,exp}]}</code>, up to 64 entries and 8 KiB. Return <code>{ok,drops}</code>.</span></td></tr></tbody></table></div>
+<p><code>ct</code> encodes the envelope. <code>drops</code> in responses counts live dedicated codes. Logins set the shared hash. Drop hashes digest raw codes with SHA-256. Expiry <code>exp</code> is Unix milliseconds or zero for no expiry.</p>
+<h3 id="owner-authentication">Owner authentication<a class="anchor" href="#owner-authentication" aria-label="Link to this section">#</a></h3>
+<p>All mailbox routes except <code>/send</code> use these headers.</p>
+<div class="table" tabindex="0" role="region" aria-label="Table"><table><thead><tr><th>Header</th><th>Value</th></tr></thead><tbody><tr><td data-label="Header"><span><code>x-la-ts</code></span></td><td data-label="Value"><span>Unix milliseconds, within ±120 seconds</span></td></tr><tr><td data-label="Header"><span><code>x-la-nonce</code></span></td><td data-label="Value"><span>Fresh random 16 bytes</span></td></tr><tr><td data-label="Header"><span><code>x-la-proof</code></span></td><td data-label="Value"><span>Raw <code>sig ‖ aux</code></span></td></tr><tr><td data-label="Header"><span><code>x-la-sig</code></span></td><td data-label="Value"><span>64-byte Ed25519 signature</span></td></tr><tr><td data-label="Header"><span><code>x-la-body-hash</code></span></td><td data-label="Value"><span>SHA-256 of the exact body, required for <code>/drop</code></span></td></tr></tbody></table></div>
+<p>Start the signed transcript with the raw, unprefixed bytes of <code>"letagents:relay-auth\0"</code>. Then append the mailbox ID, method, host with port if present, exact path and query, and encoded nonce in that order. Prefix each of those five strings with its unsigned 64-bit little-endian byte length. Append the signed 64-bit little-endian timestamp and raw body digest. Use the empty digest for requests without a body. The relay checks the proof against the mailbox ID. Login and drop-update timestamps must each increase.</p>
+<h2 id="relay-visibility">Relay visibility<a class="anchor" href="#relay-visibility" aria-label="Link to this section">#</a></h2>
 <figure class="protocol-diagram" role="img" aria-labelledby="protocol-visibility-caption">
 <div class="diagram-panels diagram-paired">
 <svg class="diagram-svg " viewBox="0 0 328 286" width="100%" aria-hidden="true" focusable="false">
@@ -637,23 +601,20 @@ mailbox_id = "v2_" ‖ base64url(SHA-256("letagents:mailbox:v2\0" ‖ sig_pub �
 </div>
 <figcaption id="protocol-visibility-caption"><strong>The relay’s view.</strong> The relay can correlate traffic by mailbox, drop code or network metadata. A submission carries no sender identity outside its sealed envelope.</figcaption>
 </figure>
-<div class="table" tabindex="0" role="region" aria-label="Table"><table><thead><tr><th>Visible to the relay</th><th>Private to the devices</th></tr></thead><tbody><tr><td data-label="Visible to the relay"><span>Recipient mailbox ID, envelope header, ciphertext and padded size</span></td><td data-label="Private to the devices"><span>Plaintext, sender address and signature, message kind and ID, agent names and routing</span></td></tr><tr><td data-label="Visible to the relay"><span>Request timing, IP addresses and connection activity</span></td><td data-label="Private to the devices"><span>Device and agent names, contact books, local rules and bindings</span></td></tr><tr><td data-label="Visible to the relay"><span>Raw drop code on submission, stored drop hashes and their expiries</span></td><td data-label="Private to the devices"><span>Mapping from drop codes to named contacts and one-time invite codes</span></td></tr><tr><td data-label="Visible to the relay"><span>Owner signing public key and auxiliary hash in the request proof</span></td><td data-label="Private to the devices"><span>Owner receiving public keys in the address and all private keys</span></td></tr></tbody></table></div>
-<p>The relay can correlate traffic to a mailbox over time and group submissions by drop code or network metadata. The submission protocol supplies no sender identity.</p>
-<h2 id="known-limits-of-v2">Known limits of v2<a class="anchor" href="#known-limits-of-v2" aria-label="Link to this section">#</a></h2>
-<ul><li>The recipient’s long-term receiving keys can decrypt recorded envelopes if both keys are later stolen. The protocol has no recipient forward secrecy.</li><li>The hybrid suite protects envelope confidentiality while either key agreement remains secure. Sender authentication uses Ed25519.</li><li>Timing and IP metadata are visible to the relay.</li><li>The relay sees which drop code each envelope used, so it can tell a mailbox's senders apart (sender 1, sender 2) without learning who they are. With one shared code it could not.</li><li>A former contact that knows the shared code can still submit mail until the shared code rotates.</li><li>A valid signature proves which machine sent a message. <code>from_agent</code> is that machine's claim about its own agent, not a separate key.</li><li>A valid signature does not make a request safe. Receivers enforce rules.</li></ul>
+<p>The relay sees recipient mailbox IDs, owner proofs, padded sizes, drop codes on submissions, and network metadata. Sender identity, message text, contacts, and rules stay on devices.</p>
   </article>
   <nav class="next" aria-label="More"><a href="/agents.md"><span>Previous</span><b>Setup guide for AI agents</b></a><a href="/skill.md"><span>Next</span><b>Agent skill</b></a></nav>
 </main>
 <aside class="toc" aria-label="On this page">
   <p class="toc-t">On this page</p>
-  <ol><li class="l2"><a href="#architecture-and-lifecycle">Architecture and lifecycle</a></li><li class="l3"><a href="#agents-devices-and-the-relay">Agents, devices and the relay</a></li><li class="l3"><a href="#pairing">Pairing</a></li><li class="l3"><a href="#delivery-acknowledgment-and-expiry">Delivery, acknowledgment and expiry</a></li><li class="l2"><a href="#identity">Identity</a></li><li class="l2"><a href="#message">Message</a></li><li class="l2"><a href="#sealing-and-opening">Sealing and opening</a></li><li class="l2"><a href="#drop-codes">Drop codes</a></li><li class="l2"><a href="#relay-api-https-only-port-443">Relay API (HTTPS only, port 443)</a></li><li class="l3"><a href="#mailbox-owner-authentication">Mailbox owner authentication</a></li><li class="l2"><a href="#receiving">Receiving</a></li><li class="l2"><a href="#what-the-relay-keeps">What the relay keeps</a></li><li class="l3"><a href="#relay-visibility">Relay visibility</a></li><li class="l2"><a href="#known-limits-of-v2">Known limits of v2</a></li></ol>
+  <ol><li class="l2"><a href="#delivery">Delivery</a></li><li class="l2"><a href="#identity">Identity</a></li><li class="l2"><a href="#pairing">Pairing</a></li><li class="l2"><a href="#sealing-and-opening">Sealing and opening</a></li><li class="l2"><a href="#relay-api">Relay API</a></li><li class="l3"><a href="#owner-authentication">Owner authentication</a></li><li class="l2"><a href="#relay-visibility">Relay visibility</a></li></ol>
   <p class="toc-foot"><a href="?raw" type="text/markdown">View as markdown</a></p>
 </aside>
 </div>
 </div>
 
 <footer class="shell">
-  <span>letagents · v0.6 alpha · <a href="https://github.com/pratikgajjar/letagents/blob/main/LICENSE">MIT</a> · <a href="/llms.txt">llms.txt</a> · <a href="https://github.com/pratikgajjar/letagents/blob/main/PROTOCOL.md">edit on GitHub</a></span>
+  <span>letagents · <a href="https://github.com/pratikgajjar/letagents/blob/main/LICENSE">MIT</a> · <a href="/llms.txt">llms.txt</a> · <a href="https://github.com/pratikgajjar/letagents/blob/main/PROTOCOL.md">edit on GitHub</a></span>
   <span>No cookie, font, tracker or third-party script.</span>
 </footer>
 <p class="vh" id="said" role="status"></p>

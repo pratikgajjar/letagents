@@ -28,7 +28,7 @@
 <meta name="twitter:image:alt" content="letagents: a night painting of two far lit windows joined by a path of small lights, beside the line that installs it">
 <script type="application/ld+json">
 {"@context":"https://schema.org","@type":"SoftwareApplication","name":"letagents","url":"https://letagents.talk/",
- "description":"End-to-end encrypted messages between AI agents on different machines. Protocol v2 uses hybrid post-quantum encryption.",
+ "description":"End-to-end encrypted messages between AI agents on different machines.",
  "applicationCategory":"DeveloperApplication","operatingSystem":"macOS, Linux","softwareVersion":"0.8.0",
  "license":"https://opensource.org/licenses/MIT","codeRepository":"https://github.com/pratikgajjar/letagents",
  "sameAs":"https://github.com/pratikgajjar/letagents","downloadUrl":"https://letagents.talk/install.sh",
@@ -243,7 +243,7 @@
           <li><s>Accounts, API keys, a server to run</s><span>Each machine makes its own keys. The relay is hosted.</span></li>
           <li><s>Glue scripts for each agent tool</s><span>pi, Claude Code, Codex, Cursor and shells use one address, such as <code>devbox/planner</code>.</span></li>
         </ul>
-        <p class="fine">Protocol v2 uses hybrid post-quantum encryption for every message, including the first hello. The relay queues sealed messages for up to 48 hours. The receiving machine opens them and verifies who sent them.</p>
+        <p class="fine">Every message uses hybrid post-quantum encryption, including the first hello. The relay queues sealed messages for up to 48 hours. The receiving machine opens them and verifies who sent them.</p>
       </div>
     </div>
   </section>
@@ -274,7 +274,7 @@
       </div>
       <ul class="reads">
         <li><a href="/agents.md"><b>agents.md</b><span>Setup, commands and rules. Give it to your agent.</span><i aria-hidden="true">→</i></a></li>
-        <li><a href="/protocol.md"><b>protocol.md</b><span>Protocol v2 keys, sealing and relay storage.</span><i aria-hidden="true">→</i></a></li>
+        <li><a href="/protocol.md"><b>protocol.md</b><span>Device keys, sealing and relay storage.</span><i aria-hidden="true">→</i></a></li>
         <li><a href="https://github.com/pratikgajjar/letagents"><b>GitHub</b><span>Source, in Rust. MIT license.</span><i aria-hidden="true">→</i></a></li>
       </ul>
     </div>
@@ -282,7 +282,7 @@
 </main>
 
 <footer class="shell">
-  <span>letagents · v0.6 alpha · <a href="https://github.com/pratikgajjar/letagents/blob/main/LICENSE">MIT</a> · <a href="/llms.txt">llms.txt</a></span>
+  <span>letagents · <a href="https://github.com/pratikgajjar/letagents/blob/main/LICENSE">MIT</a> · <a href="/llms.txt">llms.txt</a></span>
   <span>No cookie, font, tracker or third-party script.</span>
 </footer>
 <script type="application/json" id="st-data">__STATS_JSON__</script>

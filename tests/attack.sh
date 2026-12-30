@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Attack suite: real attacks against a local relay (wrangler dev), real daemons, a real pi-intercom broker and
+# Security checks against a local relay, native daemons, a pi-intercom broker and
 # the real letagents binary. Each check is an attack that must fail (or a control that must work).
 # The attacker's tools are in tests/attack.mjs. Prints one line per check; exits non-zero if any fails.
 #
@@ -15,7 +15,7 @@
 set -u
 set -m
 # The harness this runs in must not choose the agent name (letagents takes it from these).
-unset LETAGENTS_AS PI_INTERCOM_SESSION_ID CLAUDE_CODE_SESSION_ID CODEX_THREAD_ID CODEX_SESSION_ID LETAGENTS_EVENTS_CONFORMANCE LETAGENTS_EVENTS_ALLOW_PRIVATE
+unset LETAGENTS_AS PI_INTERCOM_SESSION_ID CLAUDE_CODE_SESSION_ID CODEX_THREAD_ID LETAGENTS_EVENTS_CONFORMANCE LETAGENTS_EVENTS_ALLOW_PRIVATE
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 AT="$ROOT/tests/attack.mjs"
@@ -34,16 +34,11 @@ if [ "${1:-}" = --prod ]; then
   check "prod page: HSTS" grep -q '^strict-transport-security: max-age=' <<<"$H"
   check "prod page: CSP default-src 'none', frame-ancestors 'none'" bash -c "grep -q \"^content-security-policy: default-src 'none'.*frame-ancestors 'none'\" <<<\"\$0\"" "$H"
   check "prod page: nosniff, no-referrer" bash -c 'grep -q "^x-content-type-options: nosniff" <<<"$0" && grep -q "^referrer-policy: no-referrer" <<<"$0"' "$H"
-  # Right after a deploy, an old worker can still answer for a few seconds: retry for up to a minute.
-  for _ in 1 2 3 4 5 6; do
-    code=$(curl -sS -o /dev/null -w '%{http_code} %{redirect_url}' http://letagents.talk/install.sh)
-    [ "$code" = "301 https://letagents.talk/install.sh" ] && break
-    sleep 10
-  done
+  code=$(curl -sS -o /dev/null -w '%{http_code} %{redirect_url}' http://letagents.talk/install.sh)
   check "prod http://install.sh redirects to https ($code)" test "$code" = "301 https://letagents.talk/install.sh"
-  code=$(curl -sS -o /dev/null -w '%{http_code}' -X POST http://letagents.talk/v2/send/v2_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA)
+  code=$(curl -sS -o /dev/null -w '%{http_code}' -X POST http://letagents.talk/send/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA)
   check "prod http API refused ($code)" test "$code" = 403
-  out=$(curl -sS -w ' %{http_code}' "$P/v2/inbox/v2_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA?drop_hash=x")
+  out=$(curl -sS -w ' %{http_code}' "$P/inbox/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA?drop_hash=x")
   check "prod unsigned inbox: 401 with a short error ($out)" grep -qx '{"error":"bad auth"} 401' <<<"$out"
   out=$(curl -sS -w ' %{http_code}' "$P/nope/../../etc/passwd")
   check "prod unknown path: JSON 404, nothing else ($out)" grep -qx '{"error":"not found"} 404' <<<"$out"
@@ -51,17 +46,12 @@ if [ "${1:-}" = --prod ]; then
   check "prod stats.json: counts only (no address, id or IP)" python3 -c '
 import json, re, sys
 s = json.loads(sys.argv[1]); t = json.dumps(s)
-assert not re.search(r"la1\.|[A-Za-z0-9_-]{43}|\b\d+\.\d+\.\d+\.\d+\b", t)' "$S"
+assert not re.search(r"la\.|[A-Za-z0-9_-]{43}|\b\d+\.\d+\.\d+\.\d+\b", t)' "$S"
   C=$(curl -sS -o /dev/null -D - "$P/stats.json" | tr -d '\r' | tr '[:upper:]' '[:lower:]' | sed -n 's/^x-letagents-commit: //p')
   check "prod x-letagents-commit is a commit id and nothing else ($C)" grep -qxE '[0-9a-f]{7,40}' <<<"$C"
   check "prod security.txt" bash -c "curl -fsS $P/.well-known/security.txt | grep -q '^Contact: '"
-  # Docs: curl gets the markdown, a browser gets the page. Retried: an old worker can answer for a few seconds.
-  for _ in 1 2 3 4 5 6; do
-    md=$(curl -sS -o /dev/null -w '%{content_type}' "$P/agents.md")
-    page=$(curl -sS -o /dev/null -w '%{content_type}' -A 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36' -H 'Accept: text/html' "$P/agents.md")
-    [ "${md%%;*} ${page%%;*}" = "text/markdown text/html" ] && break
-    sleep 10
-  done
+  md=$(curl -sS -o /dev/null -w '%{content_type}' "$P/agents.md")
+  page=$(curl -sS -o /dev/null -w '%{content_type}' -A 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36' -H 'Accept: text/html' "$P/agents.md")
   check "prod /agents.md: markdown for curl ($md), HTML for a browser ($page)" test "${md%%;*} ${page%%;*}" = "text/markdown text/html"
   finish
   exit
@@ -91,7 +81,7 @@ fi
 
 PORT=$(free_port)
 RELAY=http://127.0.0.1:$PORT
-(cd "$ROOT/relay" && exec npx --yes wrangler@latest dev --ip 127.0.0.1 --port "$PORT" --persist-to "$T/state" --show-interactive-dev-session=false >"$T/relay.log" 2>&1) &
+(cd "$ROOT/relay" && exec npx --yes wrangler@latest dev --ip 127.0.0.1 --port "$PORT" --inspector-port 0 --persist-to "$T/state" --show-interactive-dev-session=false >"$T/relay.log" 2>&1) &
 PIDS+=($!)
 wait_for 300 curl -fsS "$RELAY/health" || die "relay did not start on $RELAY"
 export LETAGENTS_RELAY=$RELAY LETAGENTS_AUTH_HOST=letagents.talk ATK_HOMES=$T
@@ -122,14 +112,16 @@ la() {
   local pi="$T/nopi" relay=$RELAY
   [ "$m" = alice ] && pi="$T/pi"
   case $m in alice | bob) relay=$WIRE ;; esac
-  LETAGENTS_HOME="$T/$m" PI_CODING_AGENT_DIR="$pi" LETAGENTS_RELAY="$relay" "$BIN" "$@"
+  local -a command=("$BIN")
+  [[ $1 != daemon ]] || command=(exec "$BIN")
+  LETAGENTS_HOME="$T/$m" PI_CODING_AGENT_DIR="$pi" LETAGENTS_RELAY="$relay" "${command[@]}" "$@"
 }
 addr() { la "$1" whoami | sed -n 's/^address: *//p'; }
 for m in alice bob carol dana ivy mallory; do la $m init $m >/dev/null || die "init $m"; done
 A=$(addr alice); B=$(addr bob); C=$(addr carol); D=$(addr dana); M=$(addr mallory)
 mailbox() { node "$AT" peer "$1"; }
 A_ID=$(mailbox "$A"); B_ID=$(mailbox "$B"); C_ID=$(mailbox "$C"); D_ID=$(mailbox "$D")
-[[ $A_ID = v2_* && $A = la2.* ]] || die "expected a v2 identity"
+[[ ${#A_ID} = 43 && $A = la.* ]] || die "expected a letagents address and mailbox ID"
 la alice contact add bobmach "$B" >/dev/null && la bob contact add alicemach "$A" >/dev/null || die "contacts"
 la alice contact add carolmach "$C" >/dev/null && la carol contact add alicemach "$A" >/dev/null || die "contacts"
 la dana check >/dev/null 2>&1 # opens dana's mailbox
@@ -159,17 +151,17 @@ check "control: the planner session got it" wait_for 10 grep -q "$SECRET" "$T/pi
 q=$(node "$AT" login mallory mailbox="$A_ID")
 out=$(node "$AT" get "$q" ip=10.1.0.1)
 check "A1 HTTPS poll of alice's mailbox with mallory's key: 401, no mail" bash -c 'head -1 <<<"$0" | grep -qx 401 && ! grep -q msgs <<<"$0"' "$out"
-out=$(node "$AT" ws "$q" ip=10.1.0.2 secs=2)
+out=$(node "$AT" ws "$(node "$AT" login mallory ws=1 mailbox="$A_ID")" ip=10.1.0.2 secs=2)
 check "A2 WSS login to alice's mailbox with mallory's key: refused, no frames" bash -c '! grep -q "^open\|\"t\"" <<<"$0"' "$out"
 
 # A captured login (from the wire, as the relay or a TLS-breaking proxy would see it) cannot be used again.
 # dana logs in once through the capture proxy:
 LETAGENTS_HOME="$T/dana" LETAGENTS_RELAY=$WIRE "$BIN" check >/dev/null 2>&1
-cap=$(node "$AT" capture "$T/wire.bin" GET "/v2/inbox/$D_ID?" last)
+cap=$(node "$AT" capture "$T/wire.bin" GET "/inbox/$D_ID?" last)
 out=$(node "$AT" get "$cap" ip=10.1.0.3 | sed -n '1p;$p' | tr -d '\n')
 check "A3 replayed HTTPS login (captured on the wire): 401 replayed ($out)" grep -q '^401{"error":"replayed"}' <<<"$out"
-capw=$(node "$AT" capture "$T/wire.bin" GET "/v2/inbox/$A_ID?")
-out=$(node "$AT" ws "$(node "$AT" login dana)" ip=10.1.0.9 secs=1)
+capw=$(node "$AT" capture "$T/wire.bin" GET "/ws/$A_ID?")
+out=$(node "$AT" ws "$(node "$AT" login dana ws=1)" ip=10.1.0.9 secs=1)
 check "A3 control: a fresh signed WebSocket request receives ready" grep -q '"t":"ready"' <<<"$out"
 out=$(node "$AT" ws "$capw" ip=10.1.0.4 secs=2)
 check "A3 replayed WSS login of alice's daemon: refused, no frames" bash -c '! grep -q "^open\|\"t\"" <<<"$0"' "$out"
@@ -190,7 +182,7 @@ ack_with_body=$(node -e 'const req = JSON.parse(process.argv[1]); req.body = Buf
 out=$(node "$AT" get "$ack_with_body" ip=10.1.0.10 | sed -n '1p')
 check "A5 a properly signed ack carrying a nonempty body: 401 ($out)" test "$out" = 401
 # (The owner's login comes from its own IP, as on the internet: in wrangler dev all local binaries share one.)
-for i in $(seq 1 12); do curl -s -o /dev/null -H "cf-connecting-ip: 10.2.0.$i" "$RELAY/v2/inbox/$D_ID?ts=$now&drop_hash=x&sig=y"; done
+for i in $(seq 1 12); do curl -s -o /dev/null -H "cf-connecting-ip: 10.2.0.$i" "$RELAY/inbox/$D_ID?ts=$now&drop_hash=x&sig=y"; done
 out=$(node "$AT" get "$(node "$AT" login dana)" ip=10.2.1.1 | sed -n '1p;$p' | tr '\n' ' ')
 check "A6 12 junk logins from 12 IPs do not lock dana out; the mail is still there (${out:0:40})" grep -q '^200 {.*"msgs":\[{' <<<"$out"
 
@@ -232,25 +224,20 @@ cp "$T/ok.env" "$T/big.env"
 truncate -s 40000 "$T/big.env"
 sendc() { curl -s -o /dev/null -w '%{http_code}' -X POST -H "cf-connecting-ip: 10.1.2.$1" "${@:2}"; }
 DROP=$(cut -d. -f5 <<<"$D")
-check "A10 send without the drop secret: 404" test "$(sendc 1 --data-binary @"$T/ok.env" "$RELAY/v2/send/$D_ID")" = 404
-check "A10 send with a wrong drop secret: 404" test "$(sendc 2 -H 'x-la-drop: AAAAAAAAAAAAAAAAAAAAAA' --data-binary @"$T/ok.env" "$RELAY/v2/send/$D_ID")" = 404
-check "A10 40 KB envelope: 413" test "$(sendc 3 -H "x-la-drop: $DROP" --data-binary @"$T/big.env" "$RELAY/v2/send/$D_ID")" = 413
-check "A10 40 KB envelope, chunked (no length): 413" test "$(sendc 4 -H "x-la-drop: $DROP" -H 'Transfer-Encoding: chunked' --data-binary @"$T/big.env" "$RELAY/v2/send/$D_ID")" = 413
-check "A10 not an envelope: 400" test "$(sendc 5 -H "x-la-drop: $DROP" --data-binary 'hello world, plain text' "$RELAY/v2/send/$D_ID")" = 400
-check "A10 mailbox that does not exist: 404" test "$(sendc 6 -H "x-la-drop: $DROP" --data-binary @"$T/ok.env" "$RELAY/v2/send/v2_BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB")" = 404
+check "A10 send without the drop secret: 404" test "$(sendc 1 --data-binary @"$T/ok.env" "$RELAY/send/$D_ID")" = 404
+check "A10 send with a wrong drop secret: 404" test "$(sendc 2 -H 'x-la-drop: AAAAAAAAAAAAAAAAAAAAAA' --data-binary @"$T/ok.env" "$RELAY/send/$D_ID")" = 404
+check "A10 40 KB envelope: 413" test "$(sendc 3 -H "x-la-drop: $DROP" --data-binary @"$T/big.env" "$RELAY/send/$D_ID")" = 413
+check "A10 40 KB envelope, chunked (no length): 413" test "$(sendc 4 -H "x-la-drop: $DROP" -H 'Transfer-Encoding: chunked' --data-binary @"$T/big.env" "$RELAY/send/$D_ID")" = 413
+check "A10 not an envelope: 400" test "$(sendc 5 -H "x-la-drop: $DROP" --data-binary 'hello world, plain text' "$RELAY/send/$D_ID")" = 400
+check "A10 mailbox that does not exist: 404" test "$(sendc 6 -H "x-la-drop: $DROP" --data-binary @"$T/ok.env" "$RELAY/send/BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB")" = 404
 
-check "A10 legacy route: 410" test "$(sendc 7 --data-binary @"$T/ok.env" "$RELAY/v1/send/$D_ID")" = 410
-printf 'LA1' | cat - <(tail -c +4 "$T/ok.env") >"$T/la1.env"
-check "A10 legacy envelope on the v2 route: 400" test "$(sendc 8 -H "x-la-drop: $DROP" --data-binary @"$T/la1.env" "$RELAY/v2/send/$D_ID")" = 400
-for offset in 4 5 6 7; do
-  python3 -c 'from pathlib import Path; import sys; b = bytearray(Path(sys.argv[1]).read_bytes()); b[int(sys.argv[3])] ^= 1; Path(sys.argv[2]).write_bytes(b)' "$T/ok.env" "$T/bad-header.env" "$offset"
-  check "A10 changed v2 header byte $offset: 400" test "$(sendc 9 -H "x-la-drop: $DROP" --data-binary @"$T/bad-header.env" "$RELAY/v2/send/$D_ID")" = 400
-done
+python3 -c 'import sys; from pathlib import Path; data = bytearray(Path(sys.argv[1]).read_bytes()); data[0] = 0; sys.stdout.buffer.write(data)' "$T/ok.env" >"$T/bad-header.env"
+check "A10 unsupported envelope format: 400" test "$(sendc 9 -H "x-la-drop: $DROP" --data-binary @"$T/bad-header.env" "$RELAY/send/$D_ID")" = 400
 
 # Path tricks on the static and API routes: no file outside the fixed list, no 5xx, no stack traces.
 bad=""
-for p in "/../../etc/passwd" "/%2e%2e/%2e%2e/etc/passwd" "/agents.md/" "/agents.md/../identity.json" "/v2/send/$D_ID/x" "/v2/inbox/..%2F$D_ID" \
-  "/v2/inbox/$D_ID%2F..%2Fsend" "/v2/ack/$D_ID/../../inbox" "//v2//inbox//$D_ID" "/build/index.js" "/wrangler.toml" "/.env" "/v2/inbox/$D_ID?ts=1&sig=%00"; do
+for p in "/../../etc/passwd" "/%2e%2e/%2e%2e/etc/passwd" "/agents.md/" "/agents.md/../identity.json" "/send/$D_ID/x" "/inbox/..%2F$D_ID" \
+  "/inbox/$D_ID%2F..%2Fsend" "/ack/$D_ID/../../inbox" "///inbox//$D_ID" "/build/index.js" "/wrangler.toml" "/.env" "/inbox/$D_ID?ts=1&sig=%00"; do
   r=$(curl -s --path-as-is -w ' %{http_code}' -H 'cf-connecting-ip: 10.1.3.1' "$RELAY$p")
   code=${r##* }; body=${r% *}
   if [ "$code" -ge 500 ] || [ "$code" = 200 ] || grep -qi "panicked\|stack\|at .*\.rs" <<<"$body"; then bad="$bad $p=$code"; fi
@@ -261,10 +248,10 @@ check "A12 stats.json: counts only, no ids, addresses or IPs" python3 -c '
 import json, re, sys
 s = json.loads(sys.argv[1]); t = json.dumps(s)
 assert not re.search(r"[A-Za-z0-9_-]{43}|\b\d+\.\d+\.\d+\.\d+\b", t), t
-for bad in sys.argv[2:]: assert bad not in t, bad' "$S" "$A_ID" "$B_ID" "$D_ID" "la2." "127.0.0.1"
+for bad in sys.argv[2:]: assert bad not in t, bad' "$S" "$A_ID" "$B_ID" "$D_ID" "la." "127.0.0.1"
 r=$(curl -s -o /dev/null -w '%{http_code} %{redirect_url}' -H 'x-forwarded-proto: http' "$RELAY/install.sh")
 check "A13 plain HTTP page: 301 to https ($r)" grep -q "^301 " <<<"$r"
-r=$(curl -s -w ' %{http_code}' -X POST -H 'x-forwarded-proto: http' -H "x-la-drop: $DROP" --data-binary @"$T/ok.env" "$RELAY/v2/send/$D_ID")
+r=$(curl -s -w ' %{http_code}' -X POST -H 'x-forwarded-proto: http' -H "x-la-drop: $DROP" --data-binary @"$T/ok.env" "$RELAY/send/$D_ID")
 check "A13 plain HTTP API: refused before the mailbox ($r)" grep -q '"use https"} 403$' <<<"$r"
 
 # ---------- E. contact admission and the pi-intercom adapter ----------
@@ -289,7 +276,7 @@ check "E2 alice forwarded nothing" bash -c "! grep -q 'out send -> carolmach (fr
 python3 -c 'import json; print(json.dumps([{"name": f"a{i}", "harness": "x\u001b[2J" if i == 0 else "x"} for i in range(300)], separators=(",", ":")))' >"$T/roster.json"
 node "$AT" seal bob "$A" kind=roster body="$(cat "$T/roster.json")" >"$T/r.env"
 out=$(node "$AT" post "$A" "$T/r.env" ip=10.1.4.1)
-check "E3 the 300-agent roster fits in a valid v2 envelope" grep -q "^202 " <<<"$out"
+check "E3 the 300-agent roster fits in a valid envelope" grep -q "^202 " <<<"$out"
 check "E3 the received roster is capped at the first 64 agents" wait_for 15 grep -qE 'roster from bobmach: a0,.*a63$' "$T/alice.log"
 sleep 3
 n=$(node "$AT" pi "$BROKER" lister 1 list | sed -n 's/^sessions //p' | python3 -c 'import json,sys; print(sum(n.startswith("bobmach/") for n in json.load(sys.stdin)))')
@@ -304,7 +291,8 @@ import re, sys
 w = open(sys.argv[1], "rb").read()
 for i in sys.argv[2:]:
     pos = [m.start() for m in re.finditer(re.escape(i.encode()), w)]
-    assert pos and all(w[p-10:p] in (b"/v2/inbox/", b"/v2/drops/") or w[p-8:p] == b"/v2/ack/" or w[p-9:p] == b"/v2/send/" for p in pos), i' "$T/wire.bin" "$B_ID" "$A_ID"
+    routes = (b"/inbox/", b"/ws/", b"/drop/", b"/ack/", b"/send/")
+    assert pos and all(any(w[p-len(route):p] == route for route in routes) for p in pos), i' "$T/wire.bin" "$B_ID" "$A_ID"
 check "B2 relay log: no message text" bash -c "! grep -q '$SECRET' '$T/relay.log'"
 check "B3 relay storage: no message text anywhere" bash -c "! grep -raq '$SECRET' '$T/state'"
 check "B3 relay storage: per mailbox only drop-code hashes, times and counters; no mailbox id, no names" python3 -c '
@@ -326,11 +314,11 @@ for f in dbs:
 python3 - "$T/wire.bin" "$A_ID" "$T/replay" <<'PY'
 import os, re, sys
 w = open(sys.argv[1], "rb").read(); os.makedirs(sys.argv[3], exist_ok=True); n = 0
-for m in re.finditer(rb"POST /v2/send/" + re.escape(sys.argv[2].encode()) + rb" HTTP/1.1\r\n(.*?)\r\n\r\n", w, re.S):
+for m in re.finditer(rb"POST /send/" + re.escape(sys.argv[2].encode()) + rb" HTTP/1.1\r\n(.*?)\r\n\r\n", w, re.S):
     h = dict(l.split(b": ", 1) for l in m.group(1).split(b"\r\n") if b": " in l)
     h = {k.lower(): v for k, v in h.items()}
     body = w[m.end():m.end() + int(h[b"content-length"])]
-    if body.startswith(b"LA2\0\x02\x01\0\0"):
+    if body.startswith(b"\x01"):
         open(f"{sys.argv[3]}/{n}.bin", "wb").write(body); n += 1
 print(n)
 PY
@@ -342,11 +330,11 @@ sleep 2
 nrep=$(ls "$T/replay" | wc -l | tr -d ' ')
 [ "$nrep" -gt 0 ] || die "no envelope to alice captured on the wire"
 before=$(count "$T/alice.log" "dropped replay")
-for f in "$T"/replay/*.bin; do curl -s -o /dev/null -X POST -H "cf-connecting-ip: 10.1.5.1" -H "x-la-drop: $(cut -d. -f5 <<<"$A")" --data-binary @"$f" "$RELAY/v2/send/$A_ID"; done
+for f in "$T"/replay/*.bin; do curl -s -o /dev/null -X POST -H "cf-connecting-ip: 10.1.5.1" -H "x-la-drop: $(cut -d. -f5 <<<"$A")" --data-binary @"$f" "$RELAY/send/$A_ID"; done
 check "B4 $nrep replayed envelopes after a restart: all dropped as replays" wait_for 20 logged "$T/alice.log" "dropped replay" -ge $((before + nrep))
 check "B4 the planner session got the secret once only" test "$(grep -c "$SECRET" "$T/pi-planner.out")" = 1
 before=$(count "$T/carol.log" "could not decrypt")
-curl -s -o /dev/null -X POST -H "x-la-drop: $(cut -d. -f5 <<<"$C")" --data-binary @"$T/replay/0.bin" "$RELAY/v2/send/$C_ID"
+curl -s -o /dev/null -X POST -H "x-la-drop: $(cut -d. -f5 <<<"$C")" --data-binary @"$T/replay/0.bin" "$RELAY/send/$C_ID"
 check "B5 envelope for alice moved into carol's mailbox: cannot decrypt" wait_for 10 logged "$T/carol.log" "could not decrypt" -gt "$before"
 before=$(count "$T/alice.log" "stale message")
 node "$AT" seal bob "$A" kind=send to_agent=planner body=late ts_offset_ms=-176400000 >"$T/old.env"
@@ -354,7 +342,7 @@ node "$AT" post "$A" "$T/old.env" ip=10.1.5.2 >/dev/null
 check "B6 envelope held back 49 h by the relay: dropped (stale)" wait_for 10 logged "$T/alice.log" "stale message" -gt "$before"
 python3 -c 'import sys; b = bytearray(open(sys.argv[1], "rb").read()); b[60] ^= 1; open(sys.argv[2], "wb").write(b)' "$T/replay/0.bin" "$T/tampered.bin"
 before=$(count "$T/alice.log" "could not decrypt")
-curl -s -o /dev/null -X POST -H "x-la-drop: $(cut -d. -f5 <<<"$A")" --data-binary @"$T/tampered.bin" "$RELAY/v2/send/$A_ID"
+curl -s -o /dev/null -X POST -H "x-la-drop: $(cut -d. -f5 <<<"$A")" --data-binary @"$T/tampered.bin" "$RELAY/send/$A_ID"
 check "B7 one flipped byte: cannot decrypt" wait_for 10 logged "$T/alice.log" "could not decrypt" -gt "$before"
 
 # ---------- C. invites ----------
@@ -384,16 +372,16 @@ check "C4 10 guessed codes: none added" bash -c "sleep 3; [ \$(LETAGENTS_HOME='$
 # Tampered invites: each field changed in transit.
 IFS=. read -r _ isig ibox ikem idrop icode <<<"$I"
 MSIG=$(cut -d. -f2 <<<"$M"); MBOX=$(cut -d. -f3 <<<"$M"); MKEM=$(cut -d. -f4 <<<"$M")
-out=$(la t1 join ivy "la2.$isig.$ibox.$ikem.AAAAAAAAAAAAAAAAAAAAAA.$icode" --me t1 --no-service 2>&1)
+out=$(la t1 join ivy "la.$isig.$ibox.$ikem.AAAAAAAAAAAAAAAAAAAAAA.$icode" --me t1 --no-service 2>&1)
 check "C5 drop changed: the relay refuses (404)" grep -q "404" <<<"$out"
-out=$(la t2 join ivy "la2.$MSIG.$ibox.$ikem.$idrop.$icode" --me t2 --no-service 2>&1)
+out=$(la t2 join ivy "la.$MSIG.$ibox.$ikem.$idrop.$icode" --me t2 --no-service 2>&1)
 check "C5 sig changed: the relay refuses (404)" grep -q "404" <<<"$out"
-out=$(la t3 join ivy "la2.$isig.$MBOX.$ikem.$idrop.$icode" --me t3 --no-service 2>&1)
+out=$(la t3 join ivy "la.$isig.$MBOX.$ikem.$idrop.$icode" --me t3 --no-service 2>&1)
 check "C5 box changed: the derived mailbox does not exist (404)" grep -q 404 <<<"$out"
-out=$(la tk join ivy "la2.$isig.$ibox.$MKEM.$idrop.$icode" --me tk --no-service 2>&1)
+out=$(la tk join ivy "la.$isig.$ibox.$MKEM.$idrop.$icode" --me tk --no-service 2>&1)
 check "C5 encapsulation key changed: the derived mailbox does not exist (404)" grep -q 404 <<<"$out"
 first=${icode:0:1}; [ "$first" = A ] && new=B || new=A
-la t4 join ivy "la2.$isig.$ibox.$ikem.$idrop.$new${icode:1}" --me t4 --no-service >/dev/null 2>&1
+la t4 join ivy "la.$isig.$ibox.$ikem.$idrop.$new${icode:1}" --me t4 --no-service >/dev/null 2>&1
 check "C5 code changed: only a contact request" wait_for 10 grep -q 'contact request .* from "t4"' "$T/ivy.log"
 # An intercepted invite: the thief joins first. One contact is added, ivy's human is told, and the real
 # joiner's hello becomes a request (so the theft shows).
@@ -473,9 +461,9 @@ node "$AT" seal bob "$A" kind=receipt reply_to=x drop="$(field bob alicemach our
 node "$AT" post "$A" "$T/g.env" ip=10.1.7.4 >/dev/null
 wait_for 10 bash -c "$(declare -f field); T='$T'; [ \"\$(field alice bobmach code)\" = '$(field bob alicemach our_drop)' ]" || die "bob's code at alice not restored"
 # Capture the table which still holds carol's drop code.
-oldtable=$(node "$AT" capture "$T/wire.bin" POST "/v2/drops/$A_ID" last)
+oldtable=$(node "$AT" capture "$T/wire.bin" POST "/drop/$A_ID" last)
 # alice removes carol.
-out=$(la alice remove carolmach 2>&1)
+out=$(la alice contact rm carolmach 2>&1)
 check "G3 alice removes carol: the relay table is updated ($out)" grep -q "refuses its drop code" <<<"$out"
 check "G3 every remaining contact has its own code, so the shared code was replaced" test "$(addr alice | cut -d. -f5)" != "$SHARED"
 node "$AT" seal carol "$A" kind=send to_agent=planner body="$X-3" >"$T/g.env"
@@ -641,11 +629,11 @@ assert c["bind"] == {"agent": "helper"} and c["note"] == "visitor" and c["rules"
 check "H18 wire: no binding, agent name or note left alice's machine" bash -c "! grep -aqE 'external engineer|visitor|guide|helper' '$T/wire.bin'"
 
 # ---------- J. regressions at the zero-install client boundary ----------
-js() { LETAGENTS_HOME="$T/js" node - "$@" <"$ROOT/web/la.mjs"; }
+js() { LETAGENTS_HOME="$T/js" node --no-experimental-websocket - "$@" <"$ROOT/web/la.mjs"; }
 la js init js >/dev/null || die "init JS identity"
 J=$(addr js)
 JI=$(la js invite --no-service --agent guide | sed -n 's/^address: *//p')
-[[ $JI = la2.* ]] || die "issue JS invite"
+[[ $JI = la.* ]] || die "issue JS invite"
 # Mint a known valid first hello with the shared core and give it the invite's own drop code.
 node "$AT" seal mallory "${JI%.*}" kind=hello full=1 body=visitor invite="${JI##*.}" |
   node "$AT" post "${JI%.*}" - ip=10.1.9.1 >/dev/null
@@ -657,7 +645,7 @@ node "$AT" seal mallory "$J" kind=send from_agent=visitor to_agent=guide body=JS
   node "$AT" post "$J" - ip=10.1.9.1 >/dev/null
 # An envelope for dana has a valid public header, but the JS client cannot open it.
 node "$AT" post "$J" "$T/d.env" ip=10.1.9.1 >/dev/null
-LA_NO_WS=1 js inbox --as guide >"$T/js.out" 2>"$T/js.err"
+js inbox --as guide >"$T/js.out" 2>"$T/js.err"
 check "J1 JS enforces bound invites (denies list and other agents, allows the bound agent)" bash -c '
   grep -q "refused list .*may not list" "$2" &&
   grep -q "refused send .*may not send vault" "$2" &&
@@ -672,7 +660,7 @@ assert [m["ct"] for m in json.loads(sys.argv[1])["msgs"]] == [Path(sys.argv[2]).
 ' "$out" "$T/d.env"
 
 # ---------- A. last: a flood of one mailbox is cut at 60 a minute ----------
-codes=$(for i in $(seq 1 64); do curl -s -o /dev/null -w '%{http_code}\n' -X POST -H "cf-connecting-ip: 10.3.$i.1" -H "x-la-drop: $DROP" --data-binary @"$T/ok.env" "$RELAY/v2/send/$D_ID"; done | sort | uniq -c | tr -s ' ' | tr '\n' ',')
+codes=$(for i in $(seq 1 64); do curl -s -o /dev/null -w '%{http_code}\n' -X POST -H "cf-connecting-ip: 10.3.$i.1" -H "x-la-drop: $DROP" --data-binary @"$T/ok.env" "$RELAY/send/$D_ID"; done | sort | uniq -c | tr -s ' ' | tr '\n' ',')
 check "A14 64 sends to one mailbox from 64 IPs in a minute: the rest get 429 ($codes)" grep -q "429" <<<"$codes"
 
 finish

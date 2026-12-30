@@ -77,8 +77,6 @@ enum Cmd {
     },
     /// List pending contact requests
     Requests,
-    /// Remove a contact and revoke its drop code at the relay (same as `contact rm`)
-    Remove { name: String },
     /// Send our address to a contact so they can add us
     Hello { contact: String },
     /// List every agent you can reach: local agents and agents on each contact's machine (needs the daemon)
@@ -131,7 +129,7 @@ enum Cmd {
     Daemon {
         /// Local agent told about contact requests (they also wait in `letagents inbox`).
         /// Never gets other agents' mail: senders must name an agent.
-        #[arg(long, alias = "target")]
+        #[arg(long)]
         notify: Option<String>,
     },
     /// Install, remove or show the background service (launchd on macOS, systemd --user on Linux)
@@ -139,7 +137,7 @@ enum Cmd {
         #[arg(value_parser = ["install", "uninstall", "status"])]
         action: String,
         /// Local agent told about contact requests
-        #[arg(long, alias = "target")]
+        #[arg(long)]
         notify: Option<String>,
     },
     /// MCP server over stdio for Claude Code, Codex, Cursor, Gemini CLI, OpenCode
@@ -191,7 +189,6 @@ enum ContactCmd {
     },
     Ls,
     /// Remove a contact and revoke its drop code at the relay (its sends are refused)
-    #[command(alias = "remove")]
     Rm {
         name: String,
     },
@@ -705,7 +702,6 @@ async fn main() -> Result<()> {
             }
             Ok(())
         }
-        Cmd::Remove { name } => remove_contact(&name).await,
         Cmd::Requests => {
             for (id, r) in store::requests()? {
                 println!("{id}  \"{}\"  {}", r.name, r.safety);

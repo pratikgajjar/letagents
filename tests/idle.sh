@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 # Idle mailbox erase: a local relay (wrangler dev) whose idle limit is 3 s (IDLE_MS var), two daemons.
-# bob goes away with mail waiting for him; his mailbox must still be erased (before, waiting mail kept it
-# alive and full for as long as alice kept sending). alice stays connected and must keep hers. When bob
-# comes back, his mailbox is made again and new mail reaches him.
+# An offline mailbox expires with mail waiting. A live owner keeps its mailbox, and a
+# returning owner can receive new mail after the relay recreates its mailbox.
 # Prints one line per check; exits non-zero if any check fails.
 #
 #   tests/idle.sh                    # builds cli/target/debug/letagents first
@@ -41,7 +40,7 @@ fi
 
 PORT=$(free_port)
 RELAY=http://127.0.0.1:$PORT
-(cd "$ROOT/relay" && exec npx --yes wrangler@latest dev --ip 127.0.0.1 --port "$PORT" --persist-to "$T/state" \
+(cd "$ROOT/relay" && exec npx --yes wrangler@latest dev --ip 127.0.0.1 --port "$PORT" --inspector-port 0 --persist-to "$T/state" \
   --var LA_COUNT_DO:1 --var IDLE_MS:3000 --show-interactive-dev-session=false >"$T/relay.log" 2>&1) &
 PIDS+=($!)
 wait_for 300 curl -fsS "$RELAY/health" || die "relay did not start on $RELAY"
@@ -49,7 +48,9 @@ wait_for 300 curl -fsS "$RELAY/health" || die "relay did not start on $RELAY"
 mkdir -p "$T/pi"
 la() { # la <machine> <letagents args...>
   local m=$1; shift
-  LETAGENTS_HOME="$T/$m" PI_CODING_AGENT_DIR="$T/pi" LETAGENTS_RELAY="$RELAY" LETAGENTS_AUTH_HOST=letagents.talk "$BIN" "$@"
+  local -a command=("$BIN")
+  [[ $1 != daemon ]] || command=(exec "$BIN")
+  LETAGENTS_HOME="$T/$m" PI_CODING_AGENT_DIR="$T/pi" LETAGENTS_RELAY="$RELAY" LETAGENTS_AUTH_HOST=letagents.talk "${command[@]}" "$@"
 }
 la alice init alice >/dev/null || die "init alice"
 la bob init bob >/dev/null || die "init bob"
@@ -69,7 +70,7 @@ wait_for 30 grep -q "inbox: connected" "$T/bob.log" || die "bob daemon did not c
 kill -- "-$BOB" 2>/dev/null || kill "$BOB"
 wait "$BOB" 2>/dev/null
 out=$(la alice send bob/worker "while you were away" --as planner 2>&1)
-sends=$(count "$T/relay.log" "POST /v2/send/v2_.* 202")
+sends=$(count "$T/relay.log" "POST /send/.* 202")
 [ "$sends" -gt 0 ] || die "no mailbox request reached the relay ($out)"
 
 # The alarm runs at the idle deadline plus one minute.

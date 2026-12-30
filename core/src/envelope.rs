@@ -2,7 +2,7 @@ use aes_gcm::{
     aead::{Aead, KeyInit, Payload},
     Aes256Gcm, Nonce,
 };
-use anyhow::{anyhow, bail, ensure, Result};
+use anyhow::{anyhow, ensure, Result};
 use ed25519_dalek::{Signature, Signer};
 use hkdf::Hkdf;
 use ml_kem::kem::{Decapsulate, Encapsulate};
@@ -15,75 +15,27 @@ use zeroize::Zeroizing;
 use crate::{
     now_ms,
     tokens::{b64, decode_fixed, digest, random_bytes, KemRng},
-    Identity, PeerKey, VERSION,
+    Identity, PeerKey,
 };
 
 pub const KINDS: [&str; 7] = ["send", "ask", "reply", "list", "roster", "receipt", "hello"];
 pub const RULE_KINDS: [&str; 4] = ["send", "ask", "reply", "list"];
 pub const MAX_AGE_MS: i64 = 48 * 3600 * 1000 + 300_000;
 
-const MESSAGE_DOMAIN: &[u8] = b"letagents-msg-v2\n";
-const ENVELOPE_DOMAIN: &[u8] = b"letagents:envelope:v2\0";
-const HKDF_INFO: &[u8] = b"letagents-v2 x25519+ml-kem-768 aes-256-gcm";
-const HEADER_LEN: usize = 8;
+const MESSAGE_DOMAIN: &[u8] = b"letagents-msg\n";
+const ENVELOPE_DOMAIN: &[u8] = b"letagents:envelope\0";
+const HKDF_INFO: &[u8] = b"letagents:envelope-key";
+const ENVELOPE_VERSION: u8 = 1;
+const HEADER_LEN: usize = 1;
 const EPHEMERAL_END: usize = HEADER_LEN + 32;
 const KEM_END: usize = EPHEMERAL_END + 1088;
 const PREFIX_LEN: usize = KEM_END + 12;
 const TAG_LEN: usize = 16;
 const PAD_TO: usize = 1024;
 
-struct EnvelopeHeader {
-    magic: [u8; 4],
-    version: u8,
-    suite: u8,
-    flags: u16,
-}
-
-impl EnvelopeHeader {
-    const CURRENT: Self = Self {
-        magic: *b"LA2\0",
-        version: VERSION,
-        suite: 1,
-        flags: 0,
-    };
-
-    fn to_bytes(&self) -> [u8; HEADER_LEN] {
-        let mut bytes = [0; HEADER_LEN];
-        bytes[..4].copy_from_slice(&self.magic);
-        bytes[4] = self.version;
-        bytes[5] = self.suite;
-        bytes[6..8].copy_from_slice(&self.flags.to_le_bytes());
-        bytes
-    }
-
-    fn validate(envelope: &[u8]) -> Result<()> {
-        if !envelope.starts_with(&Self::CURRENT.magic) {
-            bail!("unsupported envelope format; Protocol v2 requires the versioned LA2 header");
-        }
-        ensure!(
-            envelope.len() >= PREFIX_LEN + TAG_LEN,
-            "truncated v2 envelope"
-        );
-        ensure!(
-            envelope[4] == Self::CURRENT.version,
-            "unsupported envelope version"
-        );
-        ensure!(
-            envelope[5] == Self::CURRENT.suite,
-            "unsupported v2 envelope suite"
-        );
-        ensure!(
-            envelope[6..8] == Self::CURRENT.flags.to_le_bytes(),
-            "unsupported v2 envelope flags"
-        );
-        Ok(())
-    }
-}
-
-/// Signed, encrypted v2 message content.
-#[derive(Serialize, Deserialize, Clone, Debug)]
+/// Signed, encrypted message content.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct Inner {
-    pub v: u8,
     pub from: String,
     pub to: String,
     pub ts: i64,
@@ -102,26 +54,6 @@ pub struct Inner {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub drop_ok: Option<String>,
     pub body: String,
-}
-
-impl Default for Inner {
-    fn default() -> Self {
-        Self {
-            v: VERSION,
-            from: String::new(),
-            to: String::new(),
-            ts: 0,
-            id: String::new(),
-            kind: String::new(),
-            reply_to: None,
-            from_agent: None,
-            to_agent: None,
-            invite: None,
-            drop: None,
-            drop_ok: None,
-            body: String::new(),
-        }
-    }
 }
 
 #[derive(Serialize)]
@@ -169,7 +101,6 @@ fn signed_message(prefix: &[u8], inner_json: &str) -> Zeroizing<Vec<u8>> {
 }
 
 fn validate_inner(inner: &Inner, mailbox_id: &str) -> Result<()> {
-    ensure!(inner.v == VERSION, "unsupported inner message version");
     ensure!(
         inner.to == mailbox_id,
         "message addressed to a different mailbox"
@@ -178,7 +109,7 @@ fn validate_inner(inner: &Inner, mailbox_id: &str) -> Result<()> {
     Ok(())
 }
 
-/// Sign and seal a v2 envelope for the recipient's public identity.
+/// Sign and seal a envelope for the recipient's public identity.
 pub fn seal(me: &Identity, to: &PeerKey, inner: &Inner) -> Result<Vec<u8>> {
     let mailbox_id = to.mailbox_id();
     validate_inner(inner, &mailbox_id)?;
@@ -203,7 +134,7 @@ pub fn seal(me: &Identity, to: &PeerKey, inner: &Inner) -> Result<Vec<u8>> {
     let mut nonce = [0; 12];
     random_bytes(&mut nonce);
     let mut envelope = Vec::with_capacity(PREFIX_LEN);
-    envelope.extend(EnvelopeHeader::CURRENT.to_bytes());
+    envelope.push(ENVELOPE_VERSION);
     envelope.extend(ephemeral_pub.as_bytes());
     envelope.extend(&kem_ct[..]);
     envelope.extend(nonce);
@@ -228,17 +159,22 @@ pub fn seal(me: &Identity, to: &PeerKey, inner: &Inner) -> Result<Vec<u8>> {
                 aad: &aad(&envelope, &mailbox_id),
             },
         )
-        .map_err(|_| anyhow!("could not encrypt v2 envelope"))?;
+        .map_err(|_| anyhow!("could not encrypt envelope"))?;
     envelope.extend(ciphertext);
     Ok(envelope)
 }
 
 /// Check a sealed envelope's public header and minimum length without opening it.
 pub fn validate_envelope_header(envelope: &[u8]) -> Result<()> {
-    EnvelopeHeader::validate(envelope)
+    ensure!(envelope.len() >= PREFIX_LEN + TAG_LEN, "truncated envelope");
+    ensure!(
+        envelope[0] == ENVELOPE_VERSION,
+        "unsupported envelope format"
+    );
+    Ok(())
 }
 
-/// Decrypt a v2 envelope and verify the sender's identity and message freshness.
+/// Decrypt a envelope and verify the sender's identity and message freshness.
 pub fn open(me: &Identity, envelope: &[u8]) -> Result<(Inner, PeerKey)> {
     validate_envelope_header(envelope)?;
     let prefix = &envelope[..PREFIX_LEN];
@@ -250,7 +186,7 @@ pub fn open(me: &Identity, envelope: &[u8]) -> Result<(Inner, PeerKey)> {
     let kem_shared = Zeroizing::new(
         me.kem
             .decapsulate_slice(kem_ct)
-            .map_err(|_| anyhow!("invalid v2 envelope"))?,
+            .map_err(|_| anyhow!("invalid envelope"))?,
     );
     let key = derive_key(
         &shared,
@@ -269,7 +205,7 @@ pub fn open(me: &Identity, envelope: &[u8]) -> Result<(Inner, PeerKey)> {
                     aad: &aad(prefix, &mailbox_id),
                 },
             )
-            .map_err(|_| anyhow!("could not decrypt v2 envelope"))?,
+            .map_err(|_| anyhow!("could not decrypt envelope"))?,
     );
     let plain: Plain = serde_json::from_slice(plaintext.trim_ascii_end())?;
     let inner: Inner = serde_json::from_str(&plain.inner)?;
