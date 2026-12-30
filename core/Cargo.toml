@@ -11,7 +11,7 @@ worker-js = ["dep:js-sys", "getrandom02/js"]
 
 [dependencies]
 # Enable zeroizing round keys in the cipher used by aes-gcm.
-aes = { version = "0.8", features = ["zeroize"] }
+aes = { version = "0.9", features = ["zeroize"] }
 aes-gcm = { version = "0.10", features = ["zeroize"] }
 anyhow = "1"
 base64 = "0.22"
