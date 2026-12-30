@@ -12,7 +12,7 @@ crate-type = ["cdylib"]
 [dependencies]
 futures-util = { version = "0.3", default-features = false }
 letagents-core = { path = "../core", features = ["worker-js"] }
-worker = "0.8.7"
+worker = "0.10.0"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 
