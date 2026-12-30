@@ -50,13 +50,13 @@ fi
 
 PORT=$(free_port)
 RELAY=http://127.0.0.1:$PORT
-(cd "$ROOT/relay" && exec npx --yes wrangler@latest dev --ip 127.0.0.1 --port "$PORT" --persist-to "$T/state" --show-interactive-dev-session=false >"$T/relay.log" 2>&1) &
+(cd "$ROOT/relay" && exec npx --yes wrangler@latest dev --ip 127.0.0.1 --port "$PORT" --inspector-port 0 --persist-to "$T/state" --show-interactive-dev-session=false >"$T/relay.log" 2>&1) &
 PIDS+=($!)
 wait_for 300 curl -fsS "$RELAY/health" || die "relay did not start on $RELAY"
 
 export LETAGENTS_RELAY=$RELAY LETAGENTS_AUTH_HOST=letagents.talk ATK_HOMES=$T
 mkdir -p "$T/pi"
-la() { local m=$1; shift; LETAGENTS_HOME="$T/$m" PI_CODING_AGENT_DIR="$T/pi" LETAGENTS_RELAY="$RELAY" LETAGENTS_AUTH_HOST=letagents.talk "$BIN" "$@"; }
+la() { local m=$1; shift; local -a command=("$BIN"); [[ $1 != daemon ]] || command=(exec "$BIN"); LETAGENTS_HOME="$T/$m" PI_CODING_AGENT_DIR="$T/pi" LETAGENTS_RELAY="$RELAY" LETAGENTS_AUTH_HOST=letagents.talk "${command[@]}" "$@"; }
 # zed: the same relay, but the client is la.mjs fed on stdin, as `curl ... | node -` would.
 zed() { LETAGENTS_HOME="$T/zed" LETAGENTS_RELAY="$RELAY" LETAGENTS_AUTH_HOST=letagents.talk node - "$@" <"$ROOT/web/la.mjs"; }
 if [ -n "${LA_RUNTIME:-}" ]; then zed() { LETAGENTS_HOME="$T/zed" LETAGENTS_RELAY="$RELAY" LETAGENTS_AUTH_HOST=letagents.talk $LA_RUNTIME "$ROOT/web/la.mjs" "$@"; }; fi
@@ -67,8 +67,8 @@ A_WHO=$(la alice whoami)
 Z_WHO=$(zed whoami)
 A_ADDR=$(sed -n 's/^address: *//p' <<<"$A_WHO")
 Z_ADDR=$(sed -n 's/^address: *//p' <<<"$Z_WHO")
-check "Rust and WASM agree on the v2 address and safety number" test "$(la zed whoami)" = "$Z_WHO"
-[[ $A_ADDR = la2.* && $Z_ADDR = la2.* ]] || die "expected la2 addresses"
+check "Rust and WASM agree on the address and safety number" test "$(la zed whoami)" = "$Z_WHO"
+[[ $A_ADDR = la.* && $Z_ADDR = la.* ]] || die "expected letagents addresses"
 # zed (la.mjs) joins with alice's one-time invite; alice's daemon adds zed when it reads the hello.
 A_INV=$(la alice invite | sed -n 's/^address: *//p')
 
@@ -144,7 +144,7 @@ capture() {
 import http.server, sys
 class H(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
-        if not self.path.startswith("/v2/send/v2_"):
+        if not self.path.startswith("/send/"):
             self.send_response(404); self.end_headers(); return
         open(sys.argv[2], "wb").write(self.rfile.read(int(self.headers["content-length"])))
         self.send_response(202); self.end_headers()
@@ -193,7 +193,8 @@ assert [m["ct"] for m in json.load(sys.stdin)["msgs"]] == [expected]
 ' "$T/a_bad.bin"
 }
 check "the zero-install client acks the good copies and leaves the bad sequence queued" still_queued
-LA_NO_WS=1 zed inbox >"$T/no-ws.out" 2>"$T/no-ws.err"
+LETAGENTS_HOME="$T/zed" LETAGENTS_RELAY="$RELAY" LETAGENTS_AUTH_HOST=letagents.talk \
+  node --no-experimental-websocket "$ROOT/web/la.mjs" inbox >"$T/no-ws.out" 2>"$T/no-ws.err"
 check "HTTPS polling reports the still-queued bad envelope" grep -q 'could not open envelope .*could not decrypt' "$T/no-ws.err"
 check "HTTPS polling also leaves the bad sequence queued" still_queued
 

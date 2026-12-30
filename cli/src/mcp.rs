@@ -37,10 +37,7 @@ pub fn session_name() -> Option<String> {
     if let Some(n) = std::env::var("LETAGENTS_AS").ok().filter(|n| !n.is_empty()) {
         return Some(n);
     }
-    if std::env::var("CLAUDE_CODE_SESSION_ID").is_ok()
-        || std::env::var("CODEX_THREAD_ID").is_ok()
-        || std::env::var("CODEX_SESSION_ID").is_ok()
-    {
+    if std::env::var("CLAUDE_CODE_SESSION_ID").is_ok() || std::env::var("CODEX_THREAD_ID").is_ok() {
         return Some(auto_name("cli").0);
     }
     std::env::var("PI_INTERCOM_SESSION_ID")
@@ -63,8 +60,7 @@ fn auto_name(client: &str) -> (String, String) {
     if let Ok(id) = std::env::var("CLAUDE_CODE_SESSION_ID") {
         return (format!("claude-{}", tail(id)), "claude-code".into());
     }
-    if let Ok(id) = std::env::var("CODEX_THREAD_ID").or_else(|_| std::env::var("CODEX_SESSION_ID"))
-    {
+    if let Ok(id) = std::env::var("CODEX_THREAD_ID") {
         return (crate::codex::name_for(&id), "codex".into());
     }
     let harness: String = client
@@ -87,10 +83,7 @@ fn auto_name(client: &str) -> (String, String) {
 const VERSIONS: [&str; 4] = ["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26"];
 
 fn capabilities() -> Value {
-    let ev = crate::events::Events::capability();
-    // The accepted key is `extensions["io.modelcontextprotocol/events"]`. The top-level `events` key is the
-    // design sketch's, kept because @ai-sdk/mcp (<= 2.0.99) reads only it. See docs/DECISIONS.md #10.
-    json!({ "tools": {}, "extensions": { crate::events::EXTENSION: ev }, "events": ev })
+    json!({ "tools": {}, "extensions": { crate::events::EXTENSION: crate::events::Events::capability() } })
 }
 
 fn tools() -> Value {
@@ -265,13 +258,6 @@ pub async fn run(fixed: Option<String>) -> Result<()> {
             continue;
         };
         let params = msg.get("params").cloned().unwrap_or(json!({}));
-        // Who the client is: initialize's clientInfo, or the per-request _meta of the 2026-07-28 lifecycle.
-        if let Some(c) = params["clientInfo"]["name"]
-            .as_str()
-            .or(params["_meta"]["io.modelcontextprotocol/clientInfo"]["name"].as_str())
-        {
-            events.set_client(c);
-        }
         if msg["method"] == json!("notifications/cancelled") {
             events.cancel(&params["requestId"]);
         }
@@ -429,7 +415,7 @@ pub async fn run(fixed: Option<String>) -> Result<()> {
         };
         let resp = match result {
             Ok(mut r) => {
-                // 2026-07-28: every result says what it is. Older clients ignore the field.
+                // Mark results complete unless the handler specifies another result type.
                 if let Some(o) = r.as_object_mut() {
                     o.entry("resultType").or_insert(json!("complete"));
                 }

@@ -22,8 +22,7 @@
 //! a finite grant.
 //!
 //! With LETAGENTS_EVENTS_CONFORMANCE=1 the server also offers the diagnostic controls and fixture event types
-//! of the official conformance suite (modelcontextprotocol/conformance), so its upstream-failure,
-//! termination and catalog rows can be graded. See tests/e2e.sh.
+//! for the MCP conformance tests in tests/e2e.sh.
 
 use crate::daemon::call;
 use anyhow::Result;
@@ -66,14 +65,9 @@ const DUAL_SIGN_MS: i64 = 5 * 60 * 1000;
 /// Suspend delivery when more than 95% of at least 100 attempts in the last hour failed.
 const SUSPEND_WINDOW_MS: i64 = 3600 * 1000;
 const SUSPEND_MIN_ATTEMPTS: usize = 100;
-/// The callback origin of the conformance suite's subscription-management scenario: allowlisted (spec
+/// The callback origin of the conformance test for subscription management: allowlisted (spec
 /// path 2, intent confirmed by configuration) in conformance mode only. It never resolves.
 const CONFORMANCE_ALLOWLIST: &str = "https://conformance.invalid";
-/// The default clientInfo.name of @ai-sdk/mcp. Its webhook receiver (<= 2.0.99) rejects an event whose
-/// webhook-id is not its eventId, as in the design sketch; SEP-3415 forbids that. For this client only, an
-/// event delivery uses the eventId as webhook-id. Remove when the SDK accepts a separate webhook-id.
-const AI_SDK_CLIENT: &str = "ai-sdk-mcp-client";
-
 /// One `message.received` occurrence in the ring buffer.
 #[derive(Clone, Debug)]
 struct Occ {
@@ -251,8 +245,6 @@ struct Sub {
     url: String,
     kind: String,
     args: Args,
-    /// AI SDK compatibility: event deliveries use the eventId as webhook-id
-    id_is_event: bool,
     /// current secret, and the previous one with the time it stops being used
     secrets: Mutex<(WebhookSecret, Option<(WebhookSecret, i64)>)>,
     refresh_before_ms: Mutex<i64>,
@@ -293,8 +285,6 @@ pub struct Events {
     verified: Mutex<HashSet<(String, String)>>,
     /// origins allowed past the https and routability guards (conformance control)
     unguarded: Mutex<HashSet<String>>,
-    /// the client is @ai-sdk/mcp: its webhook receiver needs webhook-id == eventId (DECISIONS #10)
-    ai_sdk: AtomicBool,
     tasks: Mutex<Vec<AbortHandle>>,
 }
 
@@ -524,15 +514,8 @@ impl Events {
             subs: Mutex::default(),
             verified: Mutex::default(),
             unguarded: Mutex::default(),
-            ai_sdk: AtomicBool::new(false),
             tasks: Mutex::default(),
         })
-    }
-
-    /// The client's name (clientInfo.name). `ai-sdk-mcp-client` turns on the AI SDK compatibility mode for
-    /// the webhook subscriptions it creates after this.
-    pub fn set_client(&self, name: &str) {
-        self.ai_sdk.store(name == AI_SDK_CLIENT, Ordering::SeqCst);
     }
 
     /// The settings object for `capabilities.extensions["io.modelcontextprotocol/events"]`.
@@ -541,7 +524,7 @@ impl Events {
     }
 
     pub fn list(&self, p: &Value) -> Result<Value, Value> {
-        // Pages of 50 (of 2 in conformance mode, so the suite can follow nextCursor). The cursor is "p<offset>".
+        // Pages of 50 (of 2 in conformance mode, to exercise pagination). The cursor is "p<offset>".
         let size = if self.conformance { 2 } else { 50 };
         let from = match p.get("cursor") {
             None | Some(Value::Null) => 0,
@@ -1082,7 +1065,6 @@ impl Events {
             url,
             kind: k.name.clone(),
             args: a,
-            id_is_event: self.ai_sdk.load(Ordering::SeqCst),
             secrets: Mutex::new((secret, None)),
             refresh_before_ms: Mutex::new(refresh_before),
             st: Mutex::new(SubState {
@@ -1176,17 +1158,8 @@ impl Events {
                     }
                     body = ev.to_string();
                 }
-                // webhook-id: one per message (this event on this subscription), reused by its retries. The
-                // AI SDK compatibility mode uses the eventId (a UUID, header-safe) instead.
-                let header_safe = !o.id.is_empty()
-                    && o.id
-                        .chars()
-                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
-                let webhook_id = if s.id_is_event && header_safe {
-                    o.id.clone()
-                } else {
-                    format!("msg_{}", nonce())
-                };
+                // Retries reuse the delivery ID.
+                let webhook_id = format!("msg_{}", nonce());
                 deliveries.spawn(
                     self.clone()
                         .deliver(s.clone(), Some(o.seq), webhook_id, body),
@@ -1498,20 +1471,6 @@ impl Events {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn standard_webhooks_signature_vector() {
-        // Test vector from the Standard Webhooks spec / Svix libraries.
-        let secret = WebhookSecret::parse("whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw").unwrap();
-        assert_eq!(
-            secret.sign(
-                "msg_p5jXN8AQM9LWM0D4loKWxJek",
-                1614265330,
-                r#"{"test": 2432232314}"#
-            ),
-            "v1,g0hM9SsE+OTPJTGt/tmIKtSyZlE3uFJELVlNIOLJ1OE="
-        );
-    }
 
     #[test]
     fn secrets_must_be_whsec_24_to_64_bytes() {

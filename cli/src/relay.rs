@@ -406,7 +406,7 @@ pub async fn deliver(to: &PeerKey, envelope: Vec<u8>) -> Result<()> {
         .context("contact address has no drop secret; ask them for their full address")?;
     for attempt in 0..2 {
         let r = http_client()?
-            .post(format!("{}/v2/send/{}", relay_url(), to.mailbox_id()))
+            .post(format!("{}/send/{}", relay_url(), to.mailbox_id()))
             .header("x-la-drop", &drop)
             .header("content-type", "application/octet-stream")
             .body(envelope.clone())
@@ -439,7 +439,7 @@ pub async fn deliver(to: &PeerKey, envelope: Vec<u8>) -> Result<()> {
 /// A refused `ts` (another process updated at the same moment) or a 429 is retried.
 pub async fn set_drops(me: &Identity, body: &str) -> Result<()> {
     for attempt in 0..3 {
-        let path = format!("/v2/drops/{}", me.mailbox_id());
+        let path = format!("/drop/{}", me.mailbox_id());
         let r = signed_http(me, reqwest::Method::POST, &path, body.as_bytes())?
             .header("content-type", "application/json")
             .body(body.to_string())
@@ -490,7 +490,7 @@ fn signed_http(
     Ok(request)
 }
 
-fn inbox_path(me: &Identity) -> Result<String> {
+fn inbox_path(me: &Identity, route: &str) -> Result<String> {
     let id = me.mailbox_id();
     // A removal may have replaced the shared code since this process started.
     let current = crate::store::identity()?;
@@ -498,7 +498,7 @@ fn inbox_path(me: &Identity) -> Result<String> {
         current.mailbox_id() == id,
         "identity changed while receiving mail"
     );
-    Ok(format!("/v2/inbox/{id}?drop_hash={}", current.drop_hash()))
+    Ok(format!("/{route}/{id}?drop_hash={}", current.drop_hash()))
 }
 
 #[derive(Deserialize)]
@@ -525,7 +525,7 @@ pub async fn fetch_counted(me: &Identity) -> Result<(Vec<Stored>, Option<i64>)> 
         msgs: Vec<Stored>,
         drops: Option<i64>,
     }
-    let r = signed_http(me, reqwest::Method::GET, &inbox_path(me)?, b"")?
+    let r = signed_http(me, reqwest::Method::GET, &inbox_path(me, "inbox")?, b"")?
         .send()
         .await?;
     if !r.status().is_success() {
@@ -567,7 +567,7 @@ pub async fn ack(me: &Identity, seqs: &[i64]) -> Result<()> {
         .map(i64::to_string)
         .collect::<Vec<_>>()
         .join(",");
-    let path = format!("/v2/ack/{}?seqs={list}", me.mailbox_id());
+    let path = format!("/ack/{}?seqs={list}", me.mailbox_id());
     let r = signed_http(me, reqwest::Method::POST, &path, b"")?
         .send()
         .await?;
@@ -626,7 +626,7 @@ where
             continue;
         }
         let started = tokio::time::Instant::now();
-        let path = match inbox_path(me) {
+        let path = match inbox_path(me, "ws") {
             Ok(path) => path,
             Err(error) => {
                 eprintln!("inbox: {error:#}");
@@ -812,7 +812,7 @@ mod tests {
         let old = std::env::var_os("LETAGENTS_RELAY");
         std::env::set_var("LETAGENTS_RELAY", "https://letagents.talk/");
         let me = Identity::generate("test");
-        let path = "/v2/inbox/test?drop_hash=example";
+        let path = "/inbox/test?drop_hash=example";
         let http = signed_http(&me, reqwest::Method::GET, path, b"");
         let ws = relay_ws_url(path);
         match old {
@@ -829,7 +829,7 @@ mod tests {
 
     #[test]
     fn proxy_for_prefers_https_proxy_for_wss() {
-        let u = url("wss://letagents.talk/v2/inbox/x");
+        let u = url("wss://letagents.talk/ws/x");
         let p = proxy_for(
             &u,
             env_map(&[
@@ -849,7 +849,7 @@ mod tests {
 
     #[test]
     fn proxy_for_falls_back_to_all_proxy_and_accepts_socks() {
-        let u = url("wss://letagents.talk/v2/inbox/x");
+        let u = url("wss://letagents.talk/ws/x");
         let p = proxy_for(&u, env_map(&[("ALL_PROXY", "socks5h://127.0.0.1:11080")]))
             .unwrap()
             .unwrap();
@@ -864,7 +864,7 @@ mod tests {
 
     #[test]
     fn proxy_for_rejects_unsupported_schemes() {
-        let u = url("wss://letagents.talk/v2/inbox/x");
+        let u = url("wss://letagents.talk/ws/x");
         assert!(proxy_for(&u, env_map(&[("HTTPS_PROXY", "ftp://proxy:21")])).is_err());
         assert!(proxy_for(&u, env_map(&[("HTTPS_PROXY", "not a url")])).is_err());
     }
@@ -924,9 +924,9 @@ mod tests {
 
     #[test]
     fn no_proxy_bypasses_localhost_and_matching_hosts() {
-        let u = url("wss://letagents.talk/v2/inbox/x");
+        let u = url("wss://letagents.talk/ws/x");
         // localhost is bypassed even with a proxy set.
-        let local = url("ws://localhost:8787/v2/inbox/x");
+        let local = url("ws://localhost:8787/ws/x");
         assert!(proxy_for(
             &local,
             env_map(&[

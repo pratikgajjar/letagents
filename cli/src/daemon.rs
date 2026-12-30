@@ -46,7 +46,7 @@ const REDELIVER_EVERY: Duration = Duration::from_secs(15);
 pub const MACHINE_INBOX: &str = "inbox";
 /// A remote agent's plain send goes back to the local agent that wrote to it within this window.
 const LAST_PEER_TTL_MS: i64 = 60 * 60 * 1000;
-/// Rosters are event-driven (docs/DECISIONS.md #14): a `list` at start, when the relay is reached again, for a
+/// Rosters are event-driven: a `list` at start, when the relay is reached again, for a
 /// new contact and for a new drop code; presence pushes on change. This slow refresh is a safety net only.
 const ROSTER_REFRESH: Duration = Duration::from_secs(6 * 3600);
 /// How often the set of local agents is checked (local only: nothing is sent unless it changed).
@@ -196,10 +196,8 @@ pub(crate) struct Spool {
     /// inbound ask id -> (contact, received at); answerable with the `reply` op
     answerable: BTreeMap<String, (String, i64)>,
     /// our ask id -> who asked; routes a reply that comes after a timeout or a daemon restart
-    #[serde(default)]
     asks: BTreeMap<String, Asker>,
     /// Relay message IDs committed with their durable local result.
-    #[serde(default)]
     seen: Seen,
     /// Claimed for a live push. The message stays on disk until the push succeeds.
     #[serde(skip)]
@@ -208,19 +206,12 @@ pub(crate) struct Spool {
 
 impl Spool {
     pub(crate) fn load() -> Result<Self> {
-        let mut spool: Self = store::read("spool.json")?;
-        // Queued IDs in an older spool are evidence of a completed local save.
-        let cut = now_ms() - letagents_core::MAX_AGE_MS;
-        for message in spool.msgs.iter().filter(|m| m.ts >= cut) {
-            spool.seen.0.entry(message.id.clone()).or_insert(message.ts);
-        }
-        Ok(spool)
+        store::read("spool.json")
     }
 
     pub(crate) fn contains(&self, id: &str) -> bool {
         let cut = now_ms() - letagents_core::MAX_AGE_MS;
         self.seen.0.get(id).is_some_and(|t| *t >= cut)
-            || self.msgs.iter().any(|m| m.id == id && m.ts >= cut)
     }
 
     fn enqueue(&mut self, m: Spooled, answerable_from: Option<&str>) {
@@ -291,7 +282,7 @@ struct Asker {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     proxy: Option<String>,
     ts: i64,
-    /// The contact it was sent to (None: a local ask, or recorded by a version before 0.6.0)
+    /// The contact it was sent to (None for a local ask)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     contact: Option<String>,
 }
@@ -2596,12 +2587,7 @@ async fn handle(hub: &Arc<Hub>, r: Req, socket_replies: &mut Vec<SocketReply>) -
             for (t, id, rx) in replies {
                 match tokio::time::timeout_at(deadline, rx).await {
                     Ok(Ok(reply)) => {
-                        // Keep the response's historical target field. The claim keeps the actual inbox.
-                        let mail = Spooled {
-                            target: MACHINE_INBOX.into(),
-                            ..reply.mail.clone()
-                        };
-                        out.push(json!({ "from": t, "reply": mail }));
+                        out.push(json!({ "from": t, "reply": reply.mail }));
                         socket_replies.push(reply);
                     }
                     _ => {
@@ -2784,7 +2770,6 @@ mod tests {
 
     fn envelope(id: &str, kind: &str) -> Inner {
         Inner {
-            v: letagents_core::VERSION,
             id: id.into(),
             kind: kind.into(),
             body: "body".into(),
@@ -2986,11 +2971,6 @@ mod tests {
         };
 
         let mut checked = envelope("from-check", "send");
-        store::write(
-            "seen.json",
-            &json!({ "from-check": checked.ts, "from-daemon": checked.ts }),
-        )
-        .unwrap();
         let mut check_spool = Spool::load().unwrap();
         assert!(!check_spool.contains("from-check"));
         crate::print_msg(&hub.me, &seal(&mut checked), &mut check_spool).unwrap();
@@ -3171,8 +3151,8 @@ mod tests {
     }
 
     #[test]
-    fn old_spools_load_and_push_claims_are_in_memory_only() {
-        let mut spool: Spool = serde_json::from_str(r#"{"msgs":[],"answerable":{}}"#).unwrap();
+    fn push_claims_are_in_memory_only() {
+        let mut spool = Spool::default();
         let ts = now_ms();
         let msg = Spooled {
             id: "m2".into(),

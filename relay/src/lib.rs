@@ -239,12 +239,12 @@ fn is_b64_len(s: &str, len: usize) -> bool {
 }
 
 fn mailbox_route(path: &str) -> Option<(&str, &str)> {
-    let (op @ ("send" | "inbox" | "ack" | "drops"), id) =
-        path.strip_prefix("/v2/")?.split_once('/')?
+    let (op @ ("send" | "inbox" | "ws" | "ack" | "drop"), id) =
+        path.strip_prefix("/")?.split_once('/')?
     else {
         return None;
     };
-    is_b64_len(id.strip_prefix("v2_")?, 43).then_some((op, id))
+    is_b64_len(id, 43).then_some((op, id))
 }
 
 fn inbox_drop_hash(url: &Url) -> Option<String> {
@@ -302,7 +302,7 @@ fn verify_owner_request(
     let host = &url[Position::BeforeHost..Position::AfterPort];
     let target = &url[Position::BeforePath..Position::AfterQuery];
     let now = now_ms();
-    let result = if op == "drops" {
+    let result = if op == "drop" {
         verify_relay_request_body_hash(id, method.as_ref(), host, target, auth, now)
     } else if op == "ack" || req.inner().body().is_none() {
         verify_relay_request(id, method.as_ref(), host, target, b"", auth, now)
@@ -392,14 +392,9 @@ fn plain_http(req: &Request) -> bool {
 async fn fetch(mut req: Request, env: Env, _ctx: Context) -> Result<Response> {
     let url = req.url()?;
     let path = url.path().to_string();
-    if path == "/v1" || path.starts_with("/v1/") {
-        return json(
-            410,
-            serde_json::json!({ "error": "Upgrade to Protocol v2 and use /v2/ routes" }),
-        );
-    }
+    let route = mailbox_route(&path);
     if plain_http(&req) {
-        if path == "/v2" || path.starts_with("/v2/") {
+        if route.is_some() {
             return json(403, serde_json::json!({ "error": "use https" }));
         }
         let mut to = url.clone();
@@ -419,7 +414,7 @@ async fn fetch(mut req: Request, env: Env, _ctx: Context) -> Result<Response> {
     };
     let get = method == Method::Get;
     match (method, path.as_str()) {
-        (Method::Get, "/") | (Method::Get, "/index.html") => {
+        (Method::Get, "/") => {
             let mut r = if wants_html_page(&req, &url) {
                 page_with_script(
                     &with_stats(&stats(&env, &url).await),
@@ -435,9 +430,7 @@ async fn fetch(mut req: Request, env: Env, _ctx: Context) -> Result<Response> {
             return Ok(r);
         }
         (Method::Get, "/agents.md") => return doc(&req, &url, AGENTS_MD, AGENTS_HTML),
-        (Method::Get, "/skill.md") | (Method::Get, "/SKILL.md") => {
-            return doc(&req, &url, SKILL_MD, SKILL_HTML)
-        }
+        (Method::Get, "/skill.md") => return doc(&req, &url, SKILL_MD, SKILL_HTML),
         (Method::Get, "/llms.txt") => return page(LLMS_TXT, "text/plain; charset=utf-8"),
         (Method::Get, "/llms-full.txt") => return page(LLMS_FULL, "text/plain; charset=utf-8"),
         (Method::Get, "/robots.txt") => return page(ROBOTS, "text/plain; charset=utf-8"),
@@ -445,9 +438,7 @@ async fn fetch(mut req: Request, env: Env, _ctx: Context) -> Result<Response> {
         (Method::Get, "/.well-known/security.txt") | (Method::Get, "/security.txt") => {
             return page(SECURITY_TXT, "text/plain; charset=utf-8")
         }
-        (Method::Get, "/protocol.md") | (Method::Get, "/PROTOCOL.md") => {
-            return doc(&req, &url, PROTOCOL_MD, PROTOCOL_HTML)
-        }
+        (Method::Get, "/protocol.md") => return doc(&req, &url, PROTOCOL_MD, PROTOCOL_HTML),
         (Method::Get, "/install.sh") => return page(INSTALL_SH, "text/plain; charset=utf-8"),
         (Method::Get, "/la.mjs") => return page(LA_MJS, "text/javascript; charset=utf-8"),
         (Method::Get, "/stats.json") => {
@@ -482,10 +473,10 @@ async fn fetch(mut req: Request, env: Env, _ctx: Context) -> Result<Response> {
         }
         _ => {}
     }
-    if let Some((op, id)) = mailbox_route(&path) {
+    if let Some((op, id)) = route {
         let ok_method = matches!(
             (op, req.inner().method().as_str()),
-            ("inbox", "GET") | ("send" | "ack" | "drops", "POST")
+            ("inbox" | "ws", "GET") | ("send" | "ack" | "drop", "POST")
         );
         if !ok_method {
             return json(405, serde_json::json!({ "error": "method not allowed" }));
@@ -507,16 +498,16 @@ async fn fetch(mut req: Request, env: Env, _ctx: Context) -> Result<Response> {
             .unwrap_or_else(|| "unknown".into());
         let per_ip = match op {
             "send" => "RL_SEND",
-            "drops" => "RL_DROPS",
+            "drop" => "RL_DROPS",
             _ => "RL_INBOX",
         };
-        let inbox_auth = (op == "inbox").then(|| {
+        let inbox_auth = matches!(op, "inbox" | "ws").then(|| {
             inbox_drop_hash(&url)
                 .ok_or("bad auth")
                 .and_then(|_| owner_auth_headers(&req))
                 .and_then(|auth| verify_owner_request(&req, &url, id, &auth, op))
         });
-        let drop_auth = if op == "drops" {
+        let drop_auth = if op == "drop" {
             match owner_auth_headers(&req).and_then(|auth| {
                 verify_owner_request(&req, &url, id, &auth, op)?;
                 Ok(auth)
@@ -569,6 +560,17 @@ async fn fetch(mut req: Request, env: Env, _ctx: Context) -> Result<Response> {
         if let Some(Err(error)) = inbox_auth {
             return unauthorized(error);
         }
+        if op == "ws"
+            && !req
+                .headers()
+                .get("upgrade")?
+                .is_some_and(|value| value.eq_ignore_ascii_case("websocket"))
+        {
+            return json(
+                426,
+                serde_json::json!({ "error": "websocket upgrade required" }),
+            );
+        }
         if op == "send" && oversized(&req, MAX_ENVELOPE)? {
             return json(413, serde_json::json!({ "error": "envelope too large" }));
         }
@@ -578,7 +580,7 @@ async fn fetch(mut req: Request, env: Env, _ctx: Context) -> Result<Response> {
             .get_stub()?;
         return stub.fetch_with_request(req).await;
     }
-    if get && path != "/v2" && !path.starts_with("/v2/") && wants_html(&req) {
+    if get && wants_html(&req) {
         let mut r = page(NOT_FOUND_HTML, "text/html; charset=utf-8")?.with_status(404);
         r.headers_mut()
             .set("cache-control", "no-store, no-transform")?;
@@ -600,7 +602,7 @@ struct Count {
 struct Seq {
     seq: i64,
 }
-/// `POST /v2/drops/<id>` body: hashes of the shared code and of each per-contact code.
+/// `POST /drop/<id>` body: hashes of the shared code and of each per-contact code.
 #[derive(Deserialize)]
 struct DropTable {
     shared: String,
@@ -725,8 +727,6 @@ impl Mailbox {
             .exec("SELECT COUNT(*) AS n FROM msgs", None)?
             .one()?;
         if count.n >= MAX_STORED {
-            // Mailboxes from before the alarm fix hold an alarm decades away: a send to a full one moves it.
-            self.schedule_cleanup().await?;
             return json(507, serde_json::json!({ "error": "mailbox full" }));
         }
         let seq: Seq = self
@@ -748,23 +748,19 @@ impl Mailbox {
     }
 
     /// The mailbox owner may read waiting envelopes and set the shared drop hash.
-    /// WSS streams live envelopes. HTTPS GET returns waiting envelopes for POST /v2/ack.
+    /// Stream envelopes over WSS or return a page over HTTPS.
     async fn inbox(
         &self,
         req: Request,
         url: &Url,
         id: &str,
         auth: RelayAuthHeaders,
+        op: &str,
     ) -> Result<Response> {
-        let websocket = req
-            .headers()
-            .get("upgrade")?
-            .map(|u| u.to_ascii_lowercase())
-            == Some("websocket".into());
         let Some(drop_hash) = inbox_drop_hash(url) else {
             return unauthorized("bad auth");
         };
-        if let Err(e) = verify_owner_request(&req, url, id, &auth, "inbox") {
+        if let Err(e) = verify_owner_request(&req, url, id, &auth, op) {
             return unauthorized(e);
         }
         let Some(after) = inbox_after(url) else {
@@ -790,7 +786,7 @@ impl Mailbox {
             self.state.set_websocket_auto_response(&pair);
         }
 
-        if !websocket {
+        if op == "inbox" {
             let mut msgs = vec![];
             for row in self
                 .sql()
@@ -845,7 +841,7 @@ impl Mailbox {
         id: &str,
         auth: RelayAuthHeaders,
     ) -> Result<Response> {
-        if let Err(error) = verify_owner_request(&req, url, id, &auth, "drops") {
+        if let Err(error) = verify_owner_request(&req, url, id, &auth, "drop") {
             return unauthorized(error);
         }
         if oversized(&req, MAX_DROPS_BODY)? {
@@ -974,8 +970,8 @@ impl DurableObject for Mailbox {
         };
         match op {
             "ack" => self.ack(req, &url, id, auth).await,
-            "drops" => self.drops(req, &url, id, auth).await,
-            _ => self.inbox(req, &url, id, auth).await,
+            "drop" => self.drops(req, &url, id, auth).await,
+            _ => self.inbox(req, &url, id, auth, op).await,
         }
     }
 
@@ -1459,17 +1455,12 @@ impl DurableObject for Stats {
                 "INSERT INTO hour (h, sent, peak) VALUES (?, 0, ?) ON CONFLICT(h) DO UPDATE SET peak = MAX(peak, excluded.peak)",
                 vec![h.into(), before.max(after).into()],
             )?;
-            // Envelopes per hour, counted by the mailboxes in the hour they came (`sent_h=<hour>:<n>`, sent
-            // late in batches). `sent=1`: one envelope now (relays before the batching).
-            let mut sent: Vec<(i64, i64)> = url
+            // Each batch attributes envelopes to their arrival hour.
+            let sent = url
                 .query_pairs()
                 .filter(|(k, _)| k == "sent_h")
                 .filter_map(|(_, v)| parse_pending(&v).pop())
-                .take(MAX_PENDING_HOURS + 2)
-                .collect();
-            if arg("sent").is_some() {
-                sent.push((h, 1));
-            }
+                .take(MAX_PENDING_HOURS + 2);
             let mut total = 0;
             for (at, n) in sent {
                 let (at, n) = (at.min(h), n.min(1_000_000));

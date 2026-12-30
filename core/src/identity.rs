@@ -1,4 +1,4 @@
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use ml_kem::{
     kem::{Key, KeyExport},
@@ -8,10 +8,7 @@ use rand::{rngs::OsRng, RngCore};
 use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::{ZeroizeOnDrop, Zeroizing};
 
-use crate::{
-    tokens::{b64, decode_fixed, digest, random_bytes, secure_eq},
-    VERSION,
-};
+use crate::tokens::{b64, decode_fixed, digest, random_bytes, secure_eq};
 
 pub(crate) type KemPrivate = ml_kem::DecapsulationKey<MlKem768>;
 type KemPublic = ml_kem::EncapsulationKey<MlKem768>;
@@ -93,13 +90,9 @@ impl Identity {
         self.peer.drop = Some(fresh_drop());
     }
 
-    /// Load a serialized v2 identity. The caller owns and must protect the input buffer.
+    /// Load a serialized identity. The caller owns and must protect the input buffer.
     pub fn from_json(bytes: &[u8]) -> Result<Self> {
         let file: IdentityFile = serde_json::from_slice(bytes).context("invalid identity file")?;
-        ensure!(
-            file.v == VERSION,
-            "unsupported identity version (Protocol v2 requires a new identity)"
-        );
         let mut sig = Zeroizing::new([0; 32]);
         let mut rcv = Zeroizing::new([0; 32]);
         let mut kem = Zeroizing::new([0; 64]);
@@ -115,7 +108,7 @@ impl Identity {
         ))
     }
 
-    /// Serialize a v2 identity, including its private keys.
+    /// Serialize an identity, including its private keys.
     pub fn to_json(&self) -> Result<Zeroizing<Vec<u8>>> {
         let rcv = Zeroizing::new(self.receiving.to_bytes());
         let kem = Zeroizing::new(
@@ -124,7 +117,6 @@ impl Identity {
                 .expect("identity key is initialized from a seed"),
         );
         let file = IdentityFile {
-            v: VERSION,
             name: self.name.clone(),
             sig: Zeroizing::new(b64(self.signing.as_bytes())),
             rcv: Zeroizing::new(b64(rcv.as_ref())),
@@ -140,7 +132,7 @@ impl Identity {
         Ok(bytes)
     }
 
-    #[cfg(all(feature = "fs", unix))]
+    #[cfg(unix)]
     pub fn load(path: &std::path::Path) -> Result<Self> {
         let bytes = Zeroizing::new(
             std::fs::read(path).with_context(|| format!("read {}", path.display()))?,
@@ -148,7 +140,7 @@ impl Identity {
         Self::from_json(&bytes).with_context(|| format!("parse {}", path.display()))
     }
 
-    #[cfg(all(feature = "fs", unix))]
+    #[cfg(unix)]
     pub fn save(&self, path: &std::path::Path) -> Result<()> {
         use std::io::Write;
 
@@ -168,13 +160,11 @@ impl Identity {
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct IdentityFile {
-    #[serde(default)]
-    v: u8,
     name: String,
     sig: Zeroizing<String>,
     rcv: Zeroizing<String>,
-    #[serde(default)]
     kem_seed: Zeroizing<String>,
     drop: Zeroizing<String>,
 }
@@ -209,13 +199,10 @@ impl PeerKey {
     /// Parse a bare address or a full invite, returning the invite code separately.
     pub fn parse_invite(address: &str) -> Result<(Self, Option<String>)> {
         let mut parts = address.trim().split('.');
-        match parts.next() {
-            Some("la2") => {}
-            Some("la1") => bail!(
-                "Protocol v2 does not support la1 addresses; ask for a new la2 address or invite"
-            ),
-            _ => bail!("expected a letagents la2 address or invite"),
-        }
+        ensure!(
+            parts.next() == Some("la"),
+            "expected a letagents address or invite"
+        );
         let sig = parts.next().context("address is missing the signing key")?;
         let rcv = parts
             .next()
@@ -253,7 +240,7 @@ impl PeerKey {
 
     pub fn address(&self, with_drop: bool) -> String {
         let mut address = format!(
-            "la2.{}.{}.{}",
+            "la.{}.{}.{}",
             b64(self.sig.as_bytes()),
             b64(self.rcv.as_bytes()),
             b64(&self.kem.to_bytes())
@@ -300,7 +287,7 @@ impl PeerKey {
 
     pub(crate) fn mailbox_aux_hash(&self) -> [u8; 32] {
         digest(&[
-            b"letagents:mailbox-aux:v2\0",
+            b"letagents:mailbox-aux\0",
             self.rcv.as_bytes(),
             &self.kem.to_bytes(),
         ])
@@ -312,7 +299,7 @@ impl PeerKey {
 
     pub fn safety_number(&self) -> String {
         let hash = digest(&[
-            b"letagents:safety:v2\0",
+            b"letagents:safety\0",
             self.sig.as_bytes(),
             self.rcv.as_bytes(),
             &self.kem.to_bytes(),
@@ -337,8 +324,7 @@ impl PeerKey {
 }
 
 pub(crate) fn mailbox_id_from_proof(sig: &[u8; 32], aux_hash: &[u8; 32]) -> String {
-    let hash = digest(&[b"letagents:mailbox:v2\0", sig, aux_hash]);
-    format!("v2_{}", b64(&hash))
+    b64(&digest(&[b"letagents:mailbox\0", sig, aux_hash]))
 }
 
 #[cfg(test)]

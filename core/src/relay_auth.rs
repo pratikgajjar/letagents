@@ -7,7 +7,7 @@ use crate::{
     Identity,
 };
 
-const DOMAIN: &[u8] = b"letagents:relay-auth:v2\0";
+const DOMAIN: &[u8] = b"letagents:relay-auth\0";
 const AUTH_WINDOW_MS: u64 = 120_000;
 
 /// Wire values for authenticating an owner's mailbox request.

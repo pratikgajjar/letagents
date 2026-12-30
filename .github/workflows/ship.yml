@@ -21,7 +21,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable (2026-12-29)
         with: { toolchain: "1.101.0", targets: wasm32-unknown-unknown }
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with: { workspaces: "core\ncli\nrelay\nwasm" }
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with: { node-version: 22 }
@@ -39,7 +39,7 @@ jobs:
       - name: idle mailbox erase (waiting mail does not keep a mailbox alive)
         timeout-minutes: 8
         run: tests/idle.sh
-      - name: Protocol v2 hybrid sealing from the first hello
+      - name: hybrid sealing from the first hello
         timeout-minutes: 10
         run: tests/pq.sh
       - name: zero-install client (web/la.mjs) against the daemon
@@ -48,7 +48,7 @@ jobs:
       - name: attacks (outsider, relay operator, invites, local machine, pi-intercom)
         timeout-minutes: 12
         run: tests/attack.sh
-      - name: cost (Durable Object requests, periodic v2 polling versus event-driven v2, one hour in 3 minutes)
+      - name: relay request budget and roster recovery
         timeout-minutes: 15
         run: tests/cost.sh
 
@@ -118,24 +118,31 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: wait for Cloudflare to serve the tested commit (20 min)
+        shell: bash
         run: |
-          for _ in $(seq 60); do
-            live=$(curl -sS -o /dev/null -D - https://letagents.talk/ | tr -d '\r' | tr '[:upper:]' '[:lower:]' | sed -n 's/^x-letagents-commit: //p')
-            if [ "$live" = "$GITHUB_SHA" ]; then
-              tests/prod-api.sh
-              echo "live: $live"
-              exit 0
+          streak=0
+          deadline=$((SECONDS + 1200))
+          while (( SECONDS < deadline )); do
+            live=$(curl -fsS --max-time 10 -o /dev/null -D - https://letagents.talk/ |
+              tr -d '\r' | tr '[:upper:]' '[:lower:]' | sed -n 's/^x-letagents-commit: //p') || live=
+            remaining=$((deadline - SECONDS))
+            if [ "$live" = "$GITHUB_SHA" ] && (( remaining > 0 )) && timeout "${remaining}s" tests/prod-api.sh; then
+              streak=$((streak + 1))
+              echo "live: $live ($streak/3 consecutive healthy polls)"
+              if (( streak == 3 )); then exit 0; fi
+            else
+              streak=0
+              echo "live: ${live:-none}, want $GITHUB_SHA with a passing API probe"
             fi
-            echo "live: ${live:-none}, want $GITHUB_SHA"
-            sleep 20
+            remaining=$((deadline - SECONDS))
+            if (( remaining <= 0 )); then break; fi
+            sleep "$((remaining < 20 ? remaining : 20))"
           done
-          echo "::error::letagents.talk did not serve $GITHUB_SHA within 20 minutes (check Workers Builds in the Cloudflare dashboard)"
+          echo "::error::letagents.talk did not serve $GITHUB_SHA with a passing API probe on 3 consecutive polls within 20 minutes"
           exit 1
       - name: production security probes (read-only, a few GETs)
         run: tests/attack.sh --prod
 
-  # A release waits for the relay it may need (prod-check: letagents.talk serves this commit), so a client
-  # never sends what the live relay refuses (v2 clients require the v2 relay).
   release-check:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs: prod-check
@@ -193,7 +200,7 @@ jobs:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with: { merge-multiple: true }
       - run: sha256sum letagents-* > SHA256SUMS && cat SHA256SUMS
-      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
+      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65
         with:
           tag_name: v${{ needs.release-check.outputs.version }}
           target_commitish: ${{ github.sha }}

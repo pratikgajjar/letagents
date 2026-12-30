@@ -2,7 +2,7 @@
 // relay, a real daemon socket or a real `letagents mcp` process, and prints what came back. The zero-install
 // regression commands also assert the results of their client and relay interactions.
 //
-// Keys come from real identity.json files (made by `letagents init`). The bundled v2 core builds and opens fixtures.
+// Keys come from real identity.json files (made by `letagents init`). The bundled core builds and opens fixtures.
 //
 //   seal <home> <to-address> [k=v ...]   envelope (base64url) on stdout. k: kind body from from_agent to_agent
 //                                        reply_to invite id ts_offset_ms full=1
@@ -10,7 +10,7 @@
 //   post <address-with-drop> <envelope-file|-> [drop=<b64>] [ip=<ip>]   HTTP status and body
 //   peer <address>                                                      mailbox ID
 //   open <home> <envelope-file>                                          verified inner message (JSON)
-//   login <home> [ts=<ms>] [host=<host>] [mailbox=<id>] [proof_with=<home>] signed inbox request (JSON)
+//   login <home> [ws=1] [ts=<ms>] [host=<host>] [mailbox=<id>] [proof_with=<home>] signed inbox request (JSON)
 //   ack <home> <seqs> [mailbox=<id>]                                     signed ack request (JSON)
 //   capture <wire-file> <method> <path-prefix> [last]                    captured owner request (JSON)
 //   drops <home> [n=<random codes>] [ts=<ms>] [sign_with=<home>] [ip=]   replace the drop-code table: status, body
@@ -79,8 +79,8 @@ const headersOf = (o) => ({ ...(o.ip ? { "cf-connecting-ip": o.ip } : {}), ...(o
 const show = async (r) => console.log(`${r.status} ${await r.text()}`);
 
 const cliScript = fileURLToPath(new URL("../web/la.mjs", import.meta.url));
-const runZero = (home, relay, ...args) => promisify(execFile)(process.execPath, [cliScript, ...args], {
-  env: { ...process.env, LETAGENTS_HOME: home, LETAGENTS_RELAY: relay, LA_NO_WS: "1" },
+const runZero = (home, relay, ...args) => promisify(execFile)(process.execPath, ["--no-experimental-websocket", cliScript, ...args], {
+  env: { ...process.env, LETAGENTS_HOME: home, LETAGENTS_RELAY: relay },
   timeout: 90_000,
 });
 
@@ -97,7 +97,7 @@ function zeroEnvelope(from, to, fields) {
     identity: from.identity,
     address: to.address,
     inner: {
-      v: core("config").version, from: from.address, to: to.id, ts: Date.now(),
+      from: from.address, to: to.id, ts: Date.now(),
       id: core("message_id"), from_agent: "visitor", ...fields,
     },
   });
@@ -124,11 +124,11 @@ async function zeroReplies() {
       for await (const chunk of req) chunks.push(chunk);
       const body = Buffer.concat(chunks);
       const url = new URL(req.url, "http://localhost");
-      const op = url.pathname.split("/")[2];
+      const op = url.pathname.split("/")[1];
       if (op === "inbox") {
         const drops = onRead?.() ?? 1;
         res.end(JSON.stringify({ msgs: queued, drops }));
-      } else if (op === "drops") {
+      } else if (op === "drop") {
         shared = JSON.parse(body).shared;
         res.end();
       } else if (op === "send") {
@@ -217,7 +217,7 @@ async function zeroPages() {
   fs.writeFileSync(`${home}/contacts.json`, JSON.stringify({
     guest: { address: guest.fullAddress, allow: ["send", "ask", "reply", "list"] },
   }));
-  const inboxPath = `/v2/inbox/${me.id}?drop_hash=${me.dropHash}`, ip = "10.8.1.1";
+  const inboxPath = `/inbox/${me.id}?drop_hash=${me.dropHash}`, ip = "10.8.1.1";
   let ts = 0;
   const getInbox = (query = "", signedQuery = query) => {
     ts = Math.max(Date.now(), ts + 1);
@@ -228,7 +228,7 @@ async function zeroPages() {
   assert.equal((await getInbox()).status, 200);
   const retained = zeroEnvelope(me, guest, { kind: "send", body: "for a different mailbox" });
   const later = zeroEnvelope(guest, me, { kind: "send", body: "after the retained page" });
-  const post = (body) => fetch(`${RELAY}/v2/send/${me.id}`, {
+  const post = (body) => fetch(`${RELAY}/send/${me.id}`, {
     method: "POST", headers: { "x-la-drop": me.drop, "cf-connecting-ip": ip }, body,
   });
   for (let i = 0; i <= 100; i++) {
@@ -285,7 +285,6 @@ switch (cmd) {
     const me = loadId(pos[0]);
     const to = peer(pos[1]);
     const inner = {
-      v: core("config").version,
       from: o.from || (o.full === "1" ? me.fullAddress : me.address),
       to: o.to_field || to.id,
       ts: Date.now() + Number(o.ts_offset_ms || 0),
@@ -305,7 +304,7 @@ switch (cmd) {
   case "post": {
     const to = peer(pos[0]);
     const env = readEnvelope(pos[1]);
-    const r = await fetch(`${RELAY}/v2/send/${to.id}`, { method: "POST", headers: { "x-la-drop": o.drop ?? to.drop ?? "", "content-type": "application/octet-stream", ...headersOf(o) }, body: env });
+    const r = await fetch(`${RELAY}/send/${to.id}`, { method: "POST", headers: { "x-la-drop": o.drop ?? to.drop ?? "", "content-type": "application/octet-stream", ...headersOf(o) }, body: env });
     await show(r);
     break;
   }
@@ -315,8 +314,8 @@ switch (cmd) {
     const method = cmd === "login" ? "GET" : "POST";
     const mailbox = o.mailbox || me.id;
     const path = cmd === "login"
-      ? `/v2/inbox/${mailbox}?drop_hash=${o.drop_hash || me.dropHash}`
-      : `/v2/ack/${mailbox}?seqs=${pos[1]}`;
+      ? `/${o.ws === "1" ? "ws" : "inbox"}/${mailbox}?drop_hash=${o.drop_hash || me.dropHash}`
+      : `/ack/${mailbox}?seqs=${pos[1]}`;
     const headers = signed(me, method, path, o);
     if (o.proof_with) {
       headers["x-la-proof"] = signed(loadId(o.proof_with), method, path, o)["x-la-proof"];
@@ -330,7 +329,7 @@ switch (cmd) {
       h: core("hash_drop", { code: core("new_drop") }), exp: 0,
     })).sort((a, b) => (a.h < b.h ? -1 : 1));
     const body = te(JSON.stringify({ shared: me.dropHash, drops }));
-    const path = `/v2/drops/${me.id}`;
+    const path = `/drop/${me.id}`;
     await show(await fetch(RELAY + path, {
       method: "POST",
       headers: { "content-type": "application/json", ...signed(signer, "POST", path, o, body), ...headersOf(o) },
@@ -341,7 +340,7 @@ switch (cmd) {
   case "capture": {
     const [file, method, prefix, which] = pos;
     const wire = fs.readFileSync(file);
-    const requests = [...wire.toString("latin1").matchAll(/(GET|POST) (\/v2\/[^ ]+) HTTP\/1\.1\r\n([^]*?)\r\n\r\n/g)]
+    const requests = [...wire.toString("latin1").matchAll(/(GET|POST) (\/[^ ]+) HTTP\/1\.1\r\n([^]*?)\r\n\r\n/g)]
       .filter((m) => m[1] === method && m[2].startsWith(prefix));
     const m = which === "last" ? requests.at(-1) : requests[0];
     if (!m) throw new Error(`no ${method} ${prefix} found on wire`);
@@ -426,7 +425,7 @@ switch (cmd) {
   case "race": {
     const to = peer(args[0]);
     const envs = args.slice(1).map((f) => unb64(fs.readFileSync(f, "utf8").trim()));
-    const rs = await Promise.all(envs.map((e) => fetch(`${RELAY}/v2/send/${to.id}`, { method: "POST", headers: { "x-la-drop": to.drop }, body: e })));
+    const rs = await Promise.all(envs.map((e) => fetch(`${RELAY}/send/${to.id}`, { method: "POST", headers: { "x-la-drop": to.drop }, body: e })));
     console.log(rs.map((r) => r.status).join(" "));
     break;
   }

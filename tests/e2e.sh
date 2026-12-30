@@ -48,7 +48,7 @@ fi
 # ---------- relay ----------
 PORT=$(free_port)
 RELAY=http://127.0.0.1:$PORT
-(cd "$ROOT/relay" && exec npx --yes wrangler@latest dev --ip 127.0.0.1 --port "$PORT" --persist-to "$T/state" --show-interactive-dev-session=false >"$T/relay.log" 2>&1) &
+(cd "$ROOT/relay" && exec npx --yes wrangler@latest dev --ip 127.0.0.1 --port "$PORT" --inspector-port 0 --persist-to "$T/state" --show-interactive-dev-session=false >"$T/relay.log" 2>&1) &
 PIDS+=($!)
 wait_for 300 curl -fsS "$RELAY/health" || die "relay did not start on $RELAY"
 check "relay without a COMMIT var: no x-letagents-commit header" bash -c "! curl -sS -D - -o /dev/null '$RELAY/health' | grep -qi '^x-letagents-commit:'"
@@ -57,7 +57,9 @@ check "relay without a COMMIT var: no x-letagents-commit header" bash -c "! curl
 mkdir -p "$T/pi" # empty pi dir: no intercom broker, so mail is queued for inbox readers
 la() { # la <machine> <letagents args...>
   local m=$1; shift
-  LETAGENTS_HOME="$T/$m" PI_CODING_AGENT_DIR="$T/pi" LETAGENTS_RELAY="$RELAY" LETAGENTS_AUTH_HOST=letagents.talk "$BIN" "$@"
+  local -a command=("$BIN")
+  [[ $1 != daemon ]] || command=(exec "$BIN")
+  LETAGENTS_HOME="$T/$m" PI_CODING_AGENT_DIR="$T/pi" LETAGENTS_RELAY="$RELAY" LETAGENTS_AUTH_HOST=letagents.talk "${command[@]}" "$@"
 }
 la alice init alice >/dev/null || die "init alice"
 la bob init bob >/dev/null || die "init bob"
@@ -121,7 +123,7 @@ check "group send: alice/ops got it" inbox_has alice ops "standup at 10"
 check "group send: alice/planner got it" inbox_has alice planner "standup at 10"
 
 # ---------- presence: a new agent shows up at the contact ----------
-# Event-driven rosters (docs/DECISIONS.md #14): the push on change, at most one a minute per contact.
+# Roster updates follow changes, at most one per minute per contact.
 start=$(date +%s)
 la alice inbox --as newcomer --wait 1 >/dev/null 2>&1
 if wait_for 60 grep -q "roster from alice: .*newcomer" "$T/bob.log"; then
@@ -171,7 +173,7 @@ fi
 # ---------- one-time invite codes ----------
 # carol uses alice's invite: alice's daemon adds her at once. dave reuses the same invite: only a request.
 INV=$(la alice invite | sed -n 's/^address: *//p')
-check "la2 invite has a sixth part (the code)" test "$(tr -cd . <<<"$INV" | wc -c | tr -d ' ')" = 5
+check "invite has six address fields" test "$(tr -cd . <<<"$INV" | wc -c | tr -d ' ')" = 5
 # join: creates carol's keys and mailbox, adds alice, sends hello with the code (one command)
 la carol join alice "$INV" --me carol >"$T/join.out" 2>&1 || { fail "join: $(cat "$T/join.out")"; }
 if wait_for 20 grep -q "added contact carol .* by invite code" "$T/alice.log"; then ok "invite: alice added carol at once"; else fail "invite: carol not added"; fi
@@ -183,16 +185,6 @@ if wait_for 20 grep -q 'contact request .* from "dave"' "$T/alice.log" && ! la a
   ok "invite: a used code only makes a contact request"
 else
   fail "invite reuse (alice contacts: $(la alice contact ls | cut -c1-20 | tr '\n' ' '))"
-fi
-
-# ---------- MCP Events: an independent client (Vercel AI SDK, its compatibility mode) ----------
-cp -R "$ROOT/tests/aisdk" "$T/aisdk" && (cd "$T/aisdk" && npm install --silent --no-audit --no-fund >/dev/null 2>&1) || die "npm install @ai-sdk/mcp"
-SEND="LETAGENTS_HOME='$T/bob' LETAGENTS_RELAY='$RELAY' LETAGENTS_AUTH_HOST=letagents.talk '$BIN' send alice/hooky 'hello events' --as worker"
-if LETAGENTS_HOME="$T/alice" PI_CODING_AGENT_DIR="$T/pi" LETAGENTS_RELAY="$RELAY" LETAGENTS_AUTH_HOST=letagents.talk \
-  node "$T/aisdk/verify.mjs" "$BIN" hooky "$SEND" >"$T/events.out" 2>&1 && grep -q '"text":"hello events"' "$T/events.out"; then
-  ok "MCP events: AI SDK client subscribed, got the signed webhook event, refreshed, unsubscribed"
-else
-  fail "MCP events (AI SDK)"; cat "$T/events.out"
 fi
 
 # ---------- replayed and tampered envelopes ----------
@@ -217,7 +209,7 @@ wait $CAP
 
 A_ID=$(node "$ROOT/tests/attack.mjs" peer "$A_ADDR") || die "alice mailbox ID"
 A_DROP=$(cut -d. -f5 <<<"$A_ADDR")
-post() { curl -s -o /dev/null -w '%{http_code}' -X POST -H "x-la-drop: $A_DROP" -H "content-type: application/octet-stream" --data-binary "@$1" "$RELAY/v2/send/$A_ID"; }
+post() { curl -s -o /dev/null -w '%{http_code}' -X POST -H "x-la-drop: $A_DROP" -H "content-type: application/octet-stream" --data-binary "@$1" "$RELAY/send/$A_ID"; }
 seen_before=$(count "$T/alice.log" "hello from a known contact")
 replays_before=$(count "$T/alice.log" "dropped replay")
 c1=$(post "$T/env.bin")
@@ -256,10 +248,10 @@ if grep -q "machines online" <<<"$PAGE" && grep -q '"peak_online"' <<<"$PAGE" &&
 # get <path> <out> [curl args...]: body to <out>, headers to <out>.h
 get() { local p=$1 o=$2; shift 2; curl -sS -o "$o" -D - "$@" "$RELAY$p" | tr -d '\r' >"$o.h"; }
 is_md() { grep -qi '^content-type: text/markdown' "$1.h" && cmp -s "$1" "$2"; }
-is_html() { grep -qi '^content-type: text/html' "$1.h" && head -c 15 "$1" | grep -q '<!doctype html>' && grep -qi "^content-security-policy: .*script-src 'sha256-" "$1.h"; }
+is_html() { grep -qi '^content-type: text/html' "$1.h" && head -c 15 "$1" | grep -q '<!doctype html>' && grep -qi "^content-security-policy: .*script-src 'sha[0-9][0-9]*-" "$1.h"; }
 varied() { grep -qi '^vary: accept, user-agent$' "$1.h"; }
 B=(-A "$BROWSER_UA" -H "Accept: $BROWSER_ACCEPT")
-for d in "/:web/agents.md" "/agents.md:web/agents.md" "/protocol.md:PROTOCOL.md" "/PROTOCOL.md:PROTOCOL.md" "/skill.md:skills/letagents/SKILL.md" "/SKILL.md:skills/letagents/SKILL.md"; do
+for d in "/:web/agents.md" "/agents.md:web/agents.md" "/protocol.md:PROTOCOL.md" "/skill.md:skills/letagents/SKILL.md"; do
   p=${d%%:*} src=$ROOT/${d#*:} o=$T/doc
   get "$p" "$o"; check "$p: curl gets the markdown, byte for byte" is_md "$o" "$src"
   check "$p: Vary: Accept, User-Agent" varied "$o"
@@ -285,7 +277,7 @@ done
 get /la.mjs "$T/la.mjs" "${B[@]}"
 check "relay serves the standalone JS client with its embedded module" cmp -s "$T/la.mjs" "$ROOT/web/la.mjs"
 get /protocol.md "$T/doc" "${B[@]}"
-check "protocol page: canonical, markdown alternate, og tags, v2 section anchor" bash -c '
+check "protocol page: canonical, markdown alternate, og tags, sealing section anchor" bash -c '
   grep -Fq "<link rel=\"canonical\" href=\"https://letagents.talk/protocol.md\">" "$0" &&
   grep -Fq "<link rel=\"alternate\" type=\"text/markdown\" href=\"?raw\"" "$0" &&
   grep -Fq "og:image\" content=\"https://letagents.talk/og.png" "$0" &&
@@ -295,14 +287,14 @@ check "protocol page: the CSP hash matches its script" python3 -c '
 import base64, hashlib, re, sys
 html, hdr = open(sys.argv[1]).read(), open(sys.argv[1] + ".h").read()
 js = html.split("<script>", 1)[1].split("</script>", 1)[0]
-h = base64.b64encode(hashlib.sha256(js.encode()).digest()).decode()
-assert "sha256-" + h in hdr, (h, hdr)' "$T/doc"
+sources = re.findall(r"\x27(sha[0-9]+)-([A-Za-z0-9+/=]+)\x27", hdr)
+assert any(base64.b64encode(hashlib.new(name, js.encode()).digest()).decode() == digest for name, digest in sources), sources' "$T/doc"
 for img in /strip-night.webp /strip-dawn.webp; do
   check "$img is served (under 30 KB)" bash -c '[ "$(curl -fsS -o /dev/null -w "%{http_code} %{content_type}" "$0")" = "200 image/webp" ] && [ "$(curl -fsS "$0" | wc -c)" -lt 30000 ]' "$RELAY$img"
 done
 
-# ---------- MCP Events: the official conformance suite ----------
-# modelcontextprotocol/conformance PR 521 (SEP-3415 server scenarios), pinned. The runner speaks Streamable
+# ---------- MCP Events: MCP conformance tests ----------
+# The MCP conformance runner speaks Streamable
 # HTTP; tests/conformance/bridge.mjs maps it to `letagents mcp` on stdio. bob/ticker writes to alice/conf
 # every 2 s, so streams, polls and webhooks have real events. That is half the relay's 60 sends a minute per
 # mailbox, and this section runs last, so no other check meets the rate limit. The Mcp-Name rows are
@@ -334,7 +326,7 @@ PY
   done
   kill "$TICKER" 2>/dev/null
 else
-  fail "conformance suite checkout ($CONF_COMMIT)"
+  fail "MCP conformance checkout ($CONF_COMMIT)"
 fi
 
 if [ "$FAILS" -eq 0 ]; then echo "e2e: all checks passed"; else echo "e2e: $FAILS check(s) failed"; fi

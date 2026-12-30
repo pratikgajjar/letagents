@@ -133,7 +133,6 @@ pub fn create_identity(name: &str) -> Result<Identity> {
 fn create_identity_at(file: &Path, name: &str) -> Result<Identity> {
     match fs::symlink_metadata(file) {
         Ok(_) => {
-            Identity::load(file)?;
             bail!("{} exists; refusing to overwrite keys", file.display());
         }
         Err(e) if e.kind() == ErrorKind::NotFound => {}
@@ -174,7 +173,7 @@ pub struct Contact {
     pub note: Option<String>,
 }
 
-/// A contact bound to one local agent. See docs/DECISIONS.md #13.
+/// A contact bound to one local agent.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Bind {
     pub agent: String,

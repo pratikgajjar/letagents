@@ -1,13 +1,11 @@
-//! Per-contact drop codes (PROTOCOL.md, "Drop codes"; docs/DECISIONS.md #12).
+//! Per-contact drop codes.
 //!
 //! Every contact gets its own drop code from us, sent inside sealed messages (`drop`) until it confirms it
 //! (`drop_ok`). The relay keeps only a hash of each code, at most 64, and never learns which contact a code
 //! belongs to. Removing a contact deletes its code at the relay, so the relay refuses its sends.
 //!
-//! The shared code (identity `drop`, in the `whoami` address) stays: contacts on older versions write with it,
-//! and a new contact added by a bare address uses it until it gets its own code. Rule: removing a contact also
-//! replaces the shared code, at once if every remaining contact writes with its own code, else as soon as the
-//! last one does (or is removed).
+//! A contact added with a shared code uses it until it receives a dedicated code. Removing a contact
+//! also replaces the shared code once every remaining contact writes with a dedicated code.
 //!
 //! State in drops.json: open invites' drop codes, the pending replacement, and what the relay holds.
 
@@ -22,7 +20,7 @@ use std::collections::BTreeMap;
 /// Most drop codes per mailbox (contacts and open invites). The relay enforces the same bound.
 pub const MAX_CODES: usize = 64;
 
-/// The body of `POST /v2/drops/<id>`: the shared code's hash and every live code's hash, sorted.
+/// The body of `POST /drop/<id>`: the shared code's hash and every live code's hash, sorted.
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Default, Debug)]
 pub struct Table {
     pub shared: String,
