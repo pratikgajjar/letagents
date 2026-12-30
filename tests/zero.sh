@@ -224,7 +224,7 @@ check "bound guest: la.mjs delivers only to the allowed agent" bash -c '
 out=$(zed send guest "wrong local agent" --as vault 2>&1)
 check "exclusive bind restricts which local agent may write to the guest" grep -q 'only guide can send to guest' <<<"$out"
 
-check "standalone drop rotation and reply correlation regressions" node "$AT" zero-replies
+check "standalone state and reply correlation regressions" node "$AT" zero-replies
 check "standalone HTTPS inbox pagination regression" node "$AT" zero-pages
 
 if [ "$FAILS" -eq 0 ]; then echo "zero: all checks passed"; else echo "zero: $FAILS check(s) failed"; fi

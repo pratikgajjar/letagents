@@ -1009,7 +1009,6 @@ impl DurableObject for Mailbox {
         _reason: String,
         _clean: bool,
     ) -> Result<()> {
-        count_do(&self.env, "mailbox ws_close");
         self.set_meta("last_seen", &now_ms().to_string())?;
         let code = if code == 1005 || code == 1006 {
             1000
@@ -1017,7 +1016,10 @@ impl DurableObject for Mailbox {
             code as u16
         };
         let _ = ws.close(Some(code), Some("bye"));
-        self.report(vec![], true).await
+        self.report(vec![], true).await?;
+        // The cost test waits for this before populating the public stats cache.
+        count_do(&self.env, "mailbox ws_close");
+        Ok(())
     }
 
     async fn websocket_error(&self, _ws: WebSocket, _error: Error) -> Result<()> {

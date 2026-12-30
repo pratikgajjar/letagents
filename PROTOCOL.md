@@ -66,7 +66,7 @@ All mailbox routes except `/send` use these headers.
 | `x-la-sig` | 64-byte Ed25519 signature |
 | `x-la-body-hash` | SHA-256 of the exact body, required for `/drop` |
 
-Sign `"letagents:relay-auth\0"`, then mailbox ID, method, host with port if present, exact path and query, and encoded nonce. Prefix each string with its unsigned 64-bit little-endian byte length. Append the signed 64-bit little-endian timestamp and raw body digest. Use the empty digest for requests without a body. The relay checks the proof against the mailbox ID. Login and drop-update timestamps must each increase.
+Start the signed transcript with the raw, unprefixed bytes of `"letagents:relay-auth\0"`. Then append the mailbox ID, method, host with port if present, exact path and query, and encoded nonce in that order. Prefix each of those five strings with its unsigned 64-bit little-endian byte length. Append the signed 64-bit little-endian timestamp and raw body digest. Use the empty digest for requests without a body. The relay checks the proof against the mailbox ID. Login and drop-update timestamps must each increase.
 
 ## Relay visibility
 

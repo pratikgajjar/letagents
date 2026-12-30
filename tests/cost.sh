@@ -98,10 +98,14 @@ for i in $(seq 0 $((WINDOW - 1))); do
   sleep $((t + i + 1 - $(date +%s) > 0 ? t + i + 1 - $(date +%s) : 0))
 done
 # WebSocket messages are billed at 20:1.
-requests=$(awk -v start="$c0" '/la-do / && ++seen > start {
+if ! requests=$(awk -v start="$c0" '/la-do / && ++seen > start {
   if (/ws_message/) ws++; else other++
-} END { printf "%.0f", other + ws / 20 }' "$LOG")
-if [ "$requests" -le "$MAX_REQUESTS" ]; then
+} END {
+  if (seen <= start) exit 1
+  printf "%.0f", other + ws / 20
+}' "$LOG"); then
+  fail "simulated hour: no Durable Object requests recorded (check LA_COUNT_DO instrumentation)"
+elif [ "$requests" -le "$MAX_REQUESTS" ]; then
   ok "simulated hour: $requests billed Durable Object requests (budget $MAX_REQUESTS)"
 else
   fail "simulated hour: $requests billed Durable Object requests (budget $MAX_REQUESTS)"
@@ -133,21 +137,27 @@ else
   fail "after an idle spell: the second change did not arrive"
 fi
 
-# Stats after a delayed flush: stop the daemons (their sockets close, every mailbox flushes), then the totals
-# must match the envelopes the relay accepted.
+# Closing the daemon sockets flushes the mailboxes. Wait for the flushes before the first stats request,
+# which populates a 60-second cache shared by all query strings.
+closes=$(count "$LOG" "la-do mailbox ws_close")
 for m in a b c; do stop "$m"; done
-accepted=$(count "$LOG" "POST /send/.* 202")
+closes_flushed() { [ "$(count "$LOG" "la-do mailbox ws_close")" -ge "$((closes + 3))" ]; }
 stats_match() {
-  curl -fsS "$RELAY/stats.json?check=$RANDOM" | python3 -c '
+  curl -fsS "$RELAY/stats.json" | python3 -c '
 import json, sys
 stats = json.load(sys.stdin)
 assert stats["messages_total"] == int(sys.argv[1]) == sum(stats["messages"]), stats
 ' "$accepted"
 }
-if wait_for 15 stats_match; then
-  ok "stats.json counts all $accepted accepted envelopes"
+if wait_for 15 closes_flushed; then
+  accepted=$(count "$LOG" "POST /send/.* 202")
+  if stats_match; then
+    ok "stats.json counts all $accepted accepted envelopes"
+  else
+    fail "stats.json does not match $accepted accepted envelopes"
+  fi
 else
-  fail "stats.json does not match $accepted accepted envelopes"
+  fail "relay did not log all three WebSocket closes and stats flushes"
 fi
 
 if [ "$FAILS" -eq 0 ]; then echo "cost: all checks passed"; else echo "cost: $FAILS check(s) failed"; fi

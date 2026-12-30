@@ -541,13 +541,12 @@
 <rect x="169" y="36" width="158" height="209" rx="6" class="diagram-card"/>
 <text x="181" y="59" class="diagram-text diagram-title" text-anchor="start">la.mjs</text>
 <text x="181" y="81" class="diagram-text " text-anchor="start">Open and handle.</text>
-<text x="181" y="100" class="diagram-text " text-anchor="start">Save fresh IDs in</text>
-<text x="181" y="119" class="diagram-text " text-anchor="start">seen.json and save</text>
-<text x="181" y="138" class="diagram-text " text-anchor="start">contact or request</text>
-<text x="181" y="157" class="diagram-text " text-anchor="start">state.</text>
-<text x="181" y="195" class="diagram-text " text-anchor="start">Leave unopened</text>
-<text x="181" y="214" class="diagram-text " text-anchor="start">or deferred mail</text>
-<text x="181" y="233" class="diagram-text " text-anchor="start">queued.</text>
+<text x="181" y="100" class="diagram-text " text-anchor="start">Save local state,</text>
+<text x="181" y="119" class="diagram-text " text-anchor="start">then record the ID</text>
+<text x="181" y="138" class="diagram-text " text-anchor="start">in seen.json.</text>
+<text x="181" y="176" class="diagram-text " text-anchor="start">Leave unopened</text>
+<text x="181" y="195" class="diagram-text " text-anchor="start">or deferred mail</text>
+<text x="181" y="214" class="diagram-text " text-anchor="start">queued.</text>
 <path d="M80 246V261H248V246 M164 261V278" class="diagram-link" marker-end="url(#delivery-ack-arrow)"/>
 <rect x="1" y="280" width="326" height="82" rx="6" class="diagram-card"/>
 <text x="13" y="303" class="diagram-text diagram-title" text-anchor="start">Ack by sequence number</text>
@@ -566,7 +565,7 @@
 <h3 id="owner-authentication">Owner authentication<a class="anchor" href="#owner-authentication" aria-label="Link to this section">#</a></h3>
 <p>All mailbox routes except <code>/send</code> use these headers.</p>
 <div class="table" tabindex="0" role="region" aria-label="Table"><table><thead><tr><th>Header</th><th>Value</th></tr></thead><tbody><tr><td data-label="Header"><span><code>x-la-ts</code></span></td><td data-label="Value"><span>Unix milliseconds, within ±120 seconds</span></td></tr><tr><td data-label="Header"><span><code>x-la-nonce</code></span></td><td data-label="Value"><span>Fresh random 16 bytes</span></td></tr><tr><td data-label="Header"><span><code>x-la-proof</code></span></td><td data-label="Value"><span>Raw <code>sig ‖ aux</code></span></td></tr><tr><td data-label="Header"><span><code>x-la-sig</code></span></td><td data-label="Value"><span>64-byte Ed25519 signature</span></td></tr><tr><td data-label="Header"><span><code>x-la-body-hash</code></span></td><td data-label="Value"><span>SHA-256 of the exact body, required for <code>/drop</code></span></td></tr></tbody></table></div>
-<p>Sign <code>"letagents:relay-auth\0"</code>, then mailbox ID, method, host with port if present, exact path and query, and encoded nonce. Prefix each string with its unsigned 64-bit little-endian byte length. Append the signed 64-bit little-endian timestamp and raw body digest. Use the empty digest for requests without a body. The relay checks the proof against the mailbox ID. Login and drop-update timestamps must each increase.</p>
+<p>Start the signed transcript with the raw, unprefixed bytes of <code>"letagents:relay-auth\0"</code>. Then append the mailbox ID, method, host with port if present, exact path and query, and encoded nonce in that order. Prefix each of those five strings with its unsigned 64-bit little-endian byte length. Append the signed 64-bit little-endian timestamp and raw body digest. Use the empty digest for requests without a body. The relay checks the proof against the mailbox ID. Login and drop-update timestamps must each increase.</p>
 <h2 id="relay-visibility">Relay visibility<a class="anchor" href="#relay-visibility" aria-label="Link to this section">#</a></h2>
 <figure class="protocol-diagram" role="img" aria-labelledby="protocol-visibility-caption">
 <div class="diagram-panels diagram-paired">

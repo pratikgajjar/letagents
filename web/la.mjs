@@ -198,12 +198,23 @@ async function ack(me, seqs) {
 // shared code, and what the relay holds.
 const MAX_CODES = 64;
 const liveCode = (c) => c.exp === 0 || c.exp > Date.now();
+const isRecord = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
 function dropState() {
   const s = read("drops.json", {});
-  s.invites ||= {};
+  if (!isRecord(s) || (s.rotate !== undefined && typeof s.rotate !== "boolean")) {
+    throw new Error("invalid drops.json");
+  }
+  const { invites = {}, relay } = s;
+  if (!isRecord(invites) || Object.values(invites).some(
+    (i) => !isRecord(i) || typeof i.drop !== "string" || !Number.isInteger(i.exp)
+  )) throw new Error("invalid drops.json invites");
+  if (relay != null && (!isRecord(relay) || typeof relay.shared !== "string" || !Array.isArray(relay.drops) ||
+    relay.drops.some((c) => !isRecord(c) || typeof c.h !== "string" || (c.exp !== undefined && !Number.isInteger(c.exp)))
+  )) throw new Error("invalid drops.json relay table");
   const open = read("invites.json", {});
-  for (const k in s.invites) if (!(s.invites[k].exp > Date.now() && open[k] > Date.now())) delete s.invites[k];
-  return s;
+  if (!isRecord(open) || Object.values(open).some((exp) => !Number.isInteger(exp))) throw new Error("invalid invites.json");
+  for (const k in invites) if (!(invites[k].exp > Date.now() && open[k] > Date.now())) delete invites[k];
+  return { ...s, invites };
 }
 const saveDrops = (s) => write("drops.json", s);
 const inUse = (s, all) => Object.values(all).filter((c) => c.our_drop).length + Object.keys(s.invites).length;
@@ -308,9 +319,9 @@ function learn(known, inner) {
   }
   if (inner.drop_ok) {
     const ok = !!c.our_drop && hashCode(c.our_drop) === inner.drop_ok;
+    confirmed = ok;
     if (ok !== !!c.our_drop_ok) {
       changed = true;
-      confirmed = ok;
       if (ok) c.our_drop_ok = true;
       else delete c.our_drop_ok;
     }
@@ -475,11 +486,17 @@ async function handle(me, as, want, message, seen, got) {
     console.error(`could not open envelope ${message.seq}: ${e.message}`);
     return false;
   }
-  const answersWant = want && inner.reply_to === want.id && sender.id === want.peerId;
   if (want && ["send", "ask", "reply"].includes(inner.kind) && (inner.kind !== want.kind || inner.reply_to !== want.id)) return false;
   if (Object.hasOwn(seen, inner.id)) return console.error(`dropped replay ${inner.id}`), true;
+  await handleMessage(me, as, want, inner, sender, got);
+  // A failed local operation must leave the queued envelope eligible for delivery again.
+  write("seen.json", { ...seen, [inner.id]: inner.ts });
   seen[inner.id] = inner.ts;
-  write("seen.json", seen);
+  return true;
+}
+
+async function handleMessage(me, as, want, inner, sender, got) {
+  const answersWant = want && inner.reply_to === want.id && sender.id === want.peerId;
   const known = contactOf(sender);
   const rotated = learn(known, inner);
   if (rotated) {
@@ -488,27 +505,27 @@ async function handle(me, as, want, message, seen, got) {
   }
   const fa = inner.from_agent || "agent";
   if (inner.kind === "hello") {
-    if (known.err !== "unknown sender" || !sender.drop) return true;
+    if (known.err !== "unknown sender" || !sender.drop) return;
     const added = inner.invite && redeemInvite(inner.invite, sender, inner.body);
     if (added) {
       await syncDrops(me).catch(() => {});
-      return console.error(`added contact ${added} (${sender.safety}): it used your invite code`), true;
+      return console.error(`added contact ${added} (${sender.safety}): it used your invite code`);
     }
     // The request id is made here, never taken from the message.
     const reqs = read("requests.json", {});
     const rid = Object.keys(reqs).find((k) => reqs[k].address === sender.fullAddress) || core("request_id");
     const name = inner.body.replace(/[^A-Za-z0-9._-]/g, "").slice(0, 32);
     write("requests.json", { ...reqs, [rid]: { address: sender.fullAddress, name, safety: sender.safety, ts: inner.ts } });
-    return console.error(`contact request ${rid} from "${name}" (${sender.safety}); accept with your human's approval: contact accept ${rid} <name>`), true;
+    return console.error(`contact request ${rid} from "${name}" (${sender.safety}); accept with your human's approval: contact accept ${rid} <name>`);
   }
   if (inner.kind === "receipt" || inner.kind === "roster") {
-    if (known.err) return true;
+    if (known.err) return;
     if (answersWant) got.push({ ...inner, contact: known.name });
     else console.error(`${inner.kind === "receipt" ? "receipt" : "presence"} from ${known.name}: ${inner.body}`);
-    return true;
+    return;
   }
   const ask = inner.kind === "reply" ? sentAsk(me, inner.reply_to) : undefined;
-  if ((want && !answersWant) || (ask && sender.id !== ask.peerId)) return true;
+  if ((want && !answersWant) || (ask && sender.id !== ask.peerId)) return;
   const replyAgent = ask?.agent ?? (answersWant ? as : undefined);
   const to = ["list", "reply"].includes(inner.kind) ? replyAgent ?? "*" : inner.to_agent || known.c?.session || (known.c?.bind ? "" : as);
   let k = authorize(known, inner.kind, fa, to, replyAgent !== undefined);
@@ -520,16 +537,18 @@ async function handle(me, as, want, message, seen, got) {
   if (k.err) {
     console.error(`refused ${inner.kind} ${inner.id} from ${fa}: ${k.err}`);
     if (k.name) await receipt("refused", k.err);
-    return true;
+    return;
   }
-  if (inner.kind === "list") return await compose(me, k.name, "roster", JSON.stringify(boundTo(read("contacts.json", {}), as) ? [] : [{ name: as, harness: "la.mjs", status: "online" }]), { replyTo: inner.id }), true;
+  if (inner.kind === "list") {
+    await compose(me, k.name, "roster", JSON.stringify(boundTo(read("contacts.json", {}), as) ? [] : [{ name: as, harness: "la.mjs", status: "online" }]), { replyTo: inner.id });
+    return;
+  }
   const msg = { from: `${k.name}/${fa}`, kind: inner.kind, id: inner.id, reply_to: inner.reply_to ?? null, to: replyAgent ?? inner.to_agent ?? null, ts: inner.ts, body: inner.body };
+  if (!want && inner.kind === "ask") write("asks.json", { ...read("asks.json", {}), [inner.id]: { contact: k.name, ts: inner.ts } });
   got.push(msg);
-  if (want) return true;
+  if (want) return;
   console.log(JSON.stringify(msg));
-  if (inner.kind === "ask") write("asks.json", { ...read("asks.json", {}), [inner.id]: { contact: k.name, ts: inner.ts } });
   if (inner.kind !== "reply") await receipt("pushed", to);
-  return true;
 }
 
 // Read the mailbox until `done(got)` or `secs` pass. Live over WSS when the runtime supports handshake headers (Node >= 22 or Bun): one login, pushed at once, acked in-band. Otherwise HTTPS polling every 10 s, because the relay
@@ -604,10 +623,11 @@ async function answer(me, as, sent, kind, secs) {
 async function removeContact(name) {
   const all = read("contacts.json", {});
   if (!all[name]) die(`no contact ${name}`);
+  const drops = dropState(), current = loadMe();
+  saveDrops({ ...drops, rotate: true });
   delete all[name];
   write("contacts.json", all);
-  saveDrops({ ...read("drops.json", {}), rotate: true });
-  const me = rotateIfDue() || loadMe();
+  const me = rotateIfDue() || current;
   try {
     await syncDrops(me);
     console.log(`removed ${name}; the relay refuses its drop code from now on`);

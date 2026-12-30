@@ -20,7 +20,7 @@
 //   watch <socket> <agent> <secs>                                        pushes received (one per line)
 //   proxy <port-file> <target-port> <capture-file>                      TCP proxy that records client bytes
 //   race <address-with-drop> <envelope-file>...                          post envelopes at the same moment
-//   zero-replies                                                        standalone client rotation and reply regressions
+//   zero-replies                                                        standalone client state and reply regressions
 //   zero-pages                                                          standalone client HTTPS pagination regression
 //   mcp <bin> <json-lines-file> [as]                                     JSON-RPC over stdio, prints answers
 //   pi <broker.sock> <name> <secs> [list | send:<to>:<text>]
@@ -206,6 +206,50 @@ async function zeroReplies() {
     };
     await assert.rejects(cli("ask", "guest/visitor", "same alias?", "--as", "guide", "--timeout", "0"), { code: 2 });
     console.log("ok   a reply from a replacement peer does not resolve the original ask");
+
+    const helloId = core("message_id");
+    enqueue({ kind: "hello", id: helloId, from: guest.fullAddress, body: "visitor" });
+    const hello = queued.at(-1);
+    const requestsPath = `${home}/requests.json`;
+    fs.writeFileSync(requestsPath, "{");
+    await assert.rejects(cli("inbox"), { code: 1 });
+    assert.equal(Object.hasOwn(JSON.parse(fs.readFileSync(`${home}/seen.json`)), helloId), false);
+    assert.ok(queued.includes(hello));
+    fs.unlinkSync(requestsPath);
+    fs.mkdirSync(`${requestsPath}.tmp`);
+    await assert.rejects(cli("inbox"), { code: 1, stderr: /EISDIR/ });
+    assert.equal(Object.hasOwn(JSON.parse(fs.readFileSync(`${home}/seen.json`)), helloId), false);
+    assert.ok(queued.includes(hello));
+    fs.rmdirSync(`${requestsPath}.tmp`);
+    assert.match((await cli("inbox")).stderr, /contact request .* from "visitor"/);
+    assert.equal(Object.values(JSON.parse(fs.readFileSync(requestsPath)))[0].address, guest.fullAddress);
+    assert.ok(!queued.includes(hello));
+    queued.push({ ...hello, seq: ++seq });
+    assert.match((await cli("inbox")).stderr, /dropped replay/);
+    assert.equal(queued.length, 0);
+    console.log("ok   a hello survives failed request reads and writes, then is delivered once after repair");
+
+    const dropsPath = `${home}/drops.json`;
+    const savedDrops = fs.readFileSync(dropsPath, "utf8");
+    const savedContacts = fs.readFileSync(`${home}/contacts.json`, "utf8");
+    const savedIdentity = fs.readFileSync(`${home}/identity.json`, "utf8");
+    for (const invalid of ["{", '{"invites":[]}']) {
+      fs.writeFileSync(dropsPath, invalid);
+      await assert.rejects(cli("contact", "rm", "guest"), { code: 1 });
+      assert.equal(fs.readFileSync(`${home}/contacts.json`, "utf8"), savedContacts);
+      assert.equal(fs.readFileSync(`${home}/identity.json`, "utf8"), savedIdentity);
+      assert.equal(fs.readFileSync(dropsPath, "utf8"), invalid);
+    }
+    fs.writeFileSync(dropsPath, savedDrops);
+    fs.writeFileSync(`${home}/invites.json`, "{");
+    await assert.rejects(cli("contact", "rm", "guest"), { code: 1 });
+    assert.equal(fs.readFileSync(`${home}/contacts.json`, "utf8"), savedContacts);
+    fs.unlinkSync(`${home}/invites.json`);
+    await cli("contact", "rm", "guest");
+    assert.deepEqual(JSON.parse(fs.readFileSync(`${home}/contacts.json`)), {});
+    assert.notEqual(shared, rotated.dropHash);
+    assert.equal(shared, loadId(home).dropHash);
+    console.log("ok   contact removal waits for valid drop state and rotates the shared code after repair");
   } finally {
     server.close();
   }

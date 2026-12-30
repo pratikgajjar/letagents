@@ -219,8 +219,8 @@ def delivery():
              "Save deliverable", "mail and replay ID", "in one spool write.",
              "Confirm directory", "sync before ack.", "", "May ack mail it", "cannot open.")
     ack.card(169, 36, 158, 209, "la.mjs",
-             "Open and handle.", "Save fresh IDs in", "seen.json and save",
-             "contact or request", "state.", "", "Leave unopened", "or deferred mail", "queued.")
+             "Open and handle.", "Save local state,", "then record the ID",
+             "in seen.json.", "", "Leave unopened", "or deferred mail", "queued.")
     ack.line("M80 246V261H248V246 M164 261V278", arrow=True)
     ack.card(1, 280, 326, 82, "Ack by sequence number",
              "WSS · ack frame on the owner connection", "HTTPS · signed POST to /ack/<id>")
